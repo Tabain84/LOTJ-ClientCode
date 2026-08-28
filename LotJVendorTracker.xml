@@ -1,0 +1,763 @@
+<?xml version="1.0" encoding="iso-8859-1"?>
+<!DOCTYPE muclient>
+<muclient>
+<plugin
+   name="LotJVendorTracker"
+   author="Tabain"
+   id="a3f82c1d4e5b7690c2d1e3f4"
+   language="Lua"
+   purpose="Tracks quantity changes on your own vendor between inventory checks"
+   save_state="y"
+   requires="4.73"
+   version="1.0"
+   >
+<description trim="y">
+<![CDATA[
+Tracks item quantities on your own vendor(s) and compares against the last time
+you checked, showing what sold, what was restocked, and what is new or gone.
+
+Each vendor is identified by Name + Room + Planet, so slot numbers do not matter.
+Works correctly across multiple characters and clan vendors.
+
+Usage
+-----
+  vendor inventory #       - Check vendor; auto-captured and compared.
+  vendor clan inventory #  - Same for clan vendors.
+  vendortrack              - Show full inventory report.
+  vendortrack compact      - Switch to compact (inline) mode.
+  vendortrack verbose      - Switch to verbose (full report) mode.
+  vendortrack clear        - Forget all saved snapshots.
+  vendortrack help         - Show help.
+
+Verbose mode tags
+-----------------
+  [+NEW]  - New item            [-GONE] - Item gone
+  [SOLD]  - Quantity decreased  [+STCK] - Quantity increased
+  [  -- ] - Unchanged (only with bare 'vendortrack')
+
+Compact mode tags (right-justified at column 80)
+------------------------------------------------
+  [--]   First scan / new item
+  [+N]   Quantity increased by N
+  [-N]   Quantity decreased by N
+  blank  Unchanged
+]]>
+</description>
+</plugin>
+
+<include name="constants.lua" />
+
+<triggers>
+
+  <trigger name="vtVendorHeader"
+     script="vtBeginVendor"
+     match="^\[\d+\]-+$"
+     regexp="y" enabled="y"
+     group="LotJVendorTracker" sequence="100" />
+
+  <trigger name="vtCaptureName"
+     script="vtCaptureName"
+     match="^Name: (.+)$"
+     regexp="y" enabled="n"
+     group="LotJVendorTrackerMeta" sequence="100" />
+
+  <trigger name="vtCaptureRoom"
+     script="vtCaptureRoom"
+     match="^Room: (.+)$"
+     regexp="y" enabled="n"
+     group="LotJVendorTrackerMeta" sequence="100" />
+
+  <trigger name="vtCapturePlanet"
+     script="vtCapturePlanet"
+     match="^Planet: (.+)$"
+     regexp="y" enabled="n"
+     group="LotJVendorTrackerMeta" sequence="100" />
+
+  <trigger name="vtCaptureCreditsVerbose"
+     script="vtCaptureCredits"
+     match="^Credits: (\d+)$"
+     regexp="y" enabled="n"
+     group="LotJVendorTrackerMeta" sequence="100" />
+
+  <trigger name="vtCaptureCreditsCompact"
+     script="vtCaptureCreditsCompact"
+     match="^Credits: (\d+)$"
+     regexp="y" enabled="n" omit_from_output="y"
+     group="LotJVendorTrackerMetaCompact" sequence="100" />
+
+  <trigger name="vtCarrying"
+     script="vtBeginItems"
+     match="^carrying:$"
+     regexp="y" enabled="n"
+     group="LotJVendorTrackerMeta" sequence="100" />
+
+  <trigger name="vtCaptureItemVerbose"
+     script="vtCaptureItemVerbose"
+     match="^   (?P&lt;item&gt;.+) \((?P&lt;qty&gt;\d+)\)$"
+     regexp="y" enabled="n"
+     group="LotJVendorTrackerItems" sequence="100" />
+
+  <trigger name="vtCaptureItemCompact"
+     script="vtCaptureItemCompact"
+     match="^   (?P&lt;item&gt;.+) \((?P&lt;qty&gt;\d+)\)$"
+     regexp="y" enabled="n" omit_from_output="y"
+     group="LotJVendorTrackerItemsCompact" sequence="100" />
+
+  <trigger name="vtVendorFooter"
+     script="vtEndVendors"
+     match="^\d+ vendor\(s\) found\.$"
+     regexp="y" enabled="n"
+     group="LotJVendorTrackerMeta" sequence="100" />
+
+</triggers>
+
+<aliases>
+
+  <alias name="vtVendorInv"
+     script="vtSendVendorInventory"
+     match="^vendor inventory (\d+)$"
+     enabled="y" ignore_case="y" regexp="y"
+     group="LotJVendorTracker" sequence="100" />
+
+  <alias name="vtClanVendorInv"
+     script="vtSendVendorInventory"
+     match="^vendor clan inventory (\d+)$"
+     enabled="y" ignore_case="y" regexp="y"
+     group="LotJVendorTracker" sequence="100" />
+
+  <alias name="vendortrack"
+     script="vtAlias"
+     match="^vendortrack(\s+(.*))?$"
+     enabled="y" ignore_case="y" regexp="y"
+     group="LotJVendorTracker" sequence="100" />
+
+</aliases>
+
+<script>
+<![CDATA[
+
+dofile(GetPluginInfo(GetPluginID(), 20) .. "lotj_colors.lua")
+
+-- ============================================================
+-- Constants
+-- ============================================================
+
+local PLUGIN_NAME = "VendorTracker"
+local LINE_WIDTH  = 80
+
+local C_MAIN = "cyan"
+local C_NEW  = "green"     -- new items / restocked
+local C_GONE = "red"       -- removed items / errors
+local C_DOWN = "yellow"    -- quantity decreased
+local C_NONE = "silver"    -- unchanged / neutral
+
+-- ============================================================
+-- State
+-- ============================================================
+
+-- prevSnapshots[vendorKey] = { _display=str, [itemKey] = { qty=N, display="..." } }
+local prevSnapshots = {}
+local compactMode   = true
+
+-- Active capture state (reset between vendors)
+local capturing
+local currentKey
+local currentDisplay
+local pendingName
+local pendingRoom
+local pendingPlanet
+local pendingCredits
+local currScan
+
+local function resetCaptureState()
+  capturing      = false
+  currentKey     = nil
+  currentDisplay = nil
+  pendingName    = nil
+  pendingRoom    = nil
+  pendingPlanet  = nil
+  pendingCredits = nil
+  currScan       = {}
+end
+
+resetCaptureState()
+
+-- ============================================================
+-- Persistence
+-- ============================================================
+
+local function serTable(t)
+  local parts = {}
+  for k, v in pairs(t) do
+    local vStr
+    local tv = type(v)
+    if     tv == "number" then vStr = tostring(v)
+    elseif tv == "string" then vStr = string.format("%q", v)
+    elseif tv == "table"  then vStr = serTable(v)
+    else                       vStr = "nil"
+    end
+    parts[#parts+1] = string.format("[%q]=%s", tostring(k), vStr)
+  end
+  return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function loadState()
+  local saved = GetVariable("prevSnapshots")
+  if saved and saved ~= "" then
+    local fn = loadstring("return " .. saved)
+    if fn then
+      local ok, result = pcall(fn)
+      if ok and type(result) == "table" then prevSnapshots = result end
+    end
+  end
+  local cm = GetVariable("compactMode")
+  if cm == "false" then compactMode = false else compactMode = true end
+end
+
+local function saveState()
+  SetVariable("prevSnapshots", serTable(prevSnapshots))
+  SetVariable("compactMode", tostring(compactMode))
+end
+
+-- ============================================================
+-- String helpers
+-- ============================================================
+
+local function trim(s) return s:match("^%s*(.-)%s*$") end
+local function lkey(s) return trim(s):lower() end
+
+-- Format an integer with comma thousands separators
+local function fmtNum(n)
+  local s = tostring(n)
+  while true do
+    local newS, k = s:gsub("^(-?%d+)(%d%d%d)", "%1,%2")
+    if k == 0 then break end
+    s = newS
+  end
+  return s
+end
+
+-- Strip all LotJ colour codes for length measurement.
+-- (lotj_colors.lua's strip_colours has a Lua pattern bug with xterm codes.)
+local function stripColours(s)
+  s = s:gsub("&#%x%x%x%x%x%x", "")
+  s = s:gsub("&&", "\0")
+  s = s:gsub("&%d%d?%d?", "")
+  s = s:gsub("&x%d%d?%d?", "")
+  s = s:gsub("&[a-zA-Z]", "")
+  return (s:gsub("%z", "&"))
+end
+
+-- Render a LotJ colour-coded string inline using ColourTell.
+local function renderColourString(s)
+  s = s:gsub("&&", "\xFE")
+  if s:sub(1,1) ~= "&" then s = "&w" .. s end
+  for code in s:gmatch("&([xrgObpcwzRGYBPCW#%d][^&]*)") do
+    local colourcode, rest
+    if     code:match("^%d") then colourcode, rest = code:match("^(%d%d?%d?)(.*)")
+    elseif code:match("^x") then colourcode, rest = code:match("^(x%d%d?%d?)(.*)")
+    elseif code:match("^#") then colourcode, rest = code:match("^(#%x%x%x%x%x%x)(.*)")
+    else                          colourcode, rest = code:sub(1,1), code:sub(2)
+    end
+    if rest and rest ~= "" then
+      rest = rest:gsub("\xFE", "&")
+      local colour = colour_conversion[colourcode]
+      if colour then
+        ColourTell(RGBColourToName(colour), "", rest)
+      elseif colourcode:sub(1,1) == "#" then
+        local rr = tonumber(colourcode:sub(2,3), 16)
+        local gg = tonumber(colourcode:sub(4,5), 16)
+        local bb = tonumber(colourcode:sub(6,7), 16)
+        ColourTell(RGBColourToName(bb*65536 + gg*256 + rr) or "white", "", rest)
+      else
+        ColourTell("white", "", rest)
+      end
+    end
+  end
+end
+
+-- Slice the coloured portion of an item name out of the line's style runs.
+local function getStyledName(plainItem, styles)
+  local styleText = ""
+  for _, v in ipairs(styles) do styleText = styleText .. v.text end
+  local startIdx, endIdx = string.find(styleText, plainItem, 1, true)
+  if not startIdx then return nil end
+  return StylesToColoursOneLine(styles, startIdx, endIdx)
+end
+
+-- ============================================================
+-- Output helpers
+-- ============================================================
+
+local function pluginPrefix(color, msg)
+  ColourTell(C_MAIN, "", "[")
+  ColourTell(color,  "", PLUGIN_NAME)
+  ColourTell(C_MAIN, "", "] ")
+  ColourNote(color,  "", msg)
+end
+
+-- ============================================================
+-- Trigger arming
+-- ============================================================
+
+local function disableAllCapture()
+  EnableTriggerGroup("LotJVendorTrackerMeta", false)
+  EnableTriggerGroup("LotJVendorTrackerMetaCompact", false)
+  EnableTrigger("vtCaptureItemVerbose", false)
+  EnableTrigger("vtCaptureItemCompact", false)
+end
+
+local function armItemTrigger()
+  EnableTrigger("vtCaptureItemVerbose", not compactMode)
+  EnableTrigger("vtCaptureItemCompact", compactMode)
+end
+
+-- ============================================================
+-- Capture state helpers
+-- ============================================================
+
+local function tryBuildKey()
+  if pendingName and pendingRoom and pendingPlanet then
+    currentKey     = lkey(pendingName) .. "|" .. lkey(pendingRoom) .. "|" .. lkey(pendingPlanet)
+    currentDisplay = pendingRoom
+  end
+end
+
+local function storeItem(plain, qty, coloured)
+  local existing = currScan[plain]
+  if existing then
+    existing.qty = existing.qty + qty
+  else
+    currScan[plain] = { qty = qty, display = coloured }
+  end
+end
+
+-- ============================================================
+-- Comparison engine
+-- ============================================================
+
+local META_KEYS = { _display=true, _credits=true, _lifetime=true }
+
+-- Returns added, removed, changed, same lists, each pre-sorted by display name.
+local function categoriseChanges(prev, curr)
+  local added, removed, changed, same = {}, {}, {}, {}
+  local seen = {}
+  for k in pairs(prev) do if not META_KEYS[k] then seen[k] = true end end
+  for k in pairs(curr) do if not META_KEYS[k] then seen[k] = true end end
+
+  for k in pairs(seen) do
+    local p, c = prev[k], curr[k]
+    if p and c then
+      if p.qty ~= c.qty then
+        changed[#changed+1] = { display=c.display, prevQty=p.qty, currQty=c.qty }
+      else
+        same[#same+1] = { display=c.display, qty=c.qty }
+      end
+    elseif c then
+      added[#added+1] = { display=c.display, qty=c.qty }
+    else
+      removed[#removed+1] = { display=p.display, qty=p.qty }
+    end
+  end
+
+  local function sortByDisplay(list)
+    for _, v in ipairs(list) do v._sort = stripColours(v.display):lower() end
+    table.sort(list, function(a, b) return a._sort < b._sort end)
+  end
+  sortByDisplay(added)
+  sortByDisplay(removed)
+  sortByDisplay(changed)
+  sortByDisplay(same)
+
+  return added, removed, changed, same
+end
+
+-- ============================================================
+-- Report rendering
+-- ============================================================
+
+local function printItemLine(tagColor, tag, display, suffix)
+  ColourTell(tagColor, "", "  " .. tag .. " ")
+  renderColourString(display)
+  ColourNote(tagColor, "", suffix)
+end
+
+local function printCreditsLine(prevCredits, currCredits, creditDelta, lifetime)
+  if not currCredits or currCredits == 0 and not lifetime then return end
+  local line = string.format("  Credits: %s", fmtNum(currCredits or 0))
+  if creditDelta and creditDelta > 0 then
+    if currCredits < prevCredits then
+      line = line .. string.format("  (was %s, presumed collected, earned +%s)",
+        fmtNum(prevCredits), fmtNum(creditDelta))
+    else
+      line = line .. string.format("  (+%s)", fmtNum(creditDelta))
+    end
+  end
+  if lifetime and lifetime > 0 then
+    line = line .. string.format("  |  Lifetime: %s", fmtNum(lifetime))
+  end
+  ColourNote(C_MAIN, "", line)
+end
+
+local function printVerboseReport(vendorDisplay, prev, curr, showAll, prevCredits, currCredits, creditDelta, lifetime)
+  local added, removed, changed, same = categoriseChanges(prev, curr)
+  local isFirstScan = (next(prev) == nil)
+  local hasChanges  = (#added + #removed + #changed) > 0 or (creditDelta and creditDelta > 0)
+
+  ColourNote(C_MAIN, "", "")
+  ColourNote(C_MAIN, "", "-------- [" .. PLUGIN_NAME .. "] " .. vendorDisplay .. " --------")
+  printCreditsLine(prevCredits, currCredits, creditDelta, lifetime)
+
+  if isFirstScan then
+    ColourNote(C_NONE, "", "  First scan - snapshot saved for next comparison.")
+    for _, v in ipairs(added) do
+      printItemLine(C_NONE, "[  -- ]", v.display, "  (qty: " .. v.qty .. ")")
+    end
+  elseif not hasChanges and not showAll then
+    ColourNote(C_NONE, "", "  No changes since last scan.")
+  else
+    for _, v in ipairs(added) do
+      printItemLine(C_NEW, "[+NEW] ", v.display, "  (qty: " .. v.qty .. ")")
+    end
+    for _, v in ipairs(removed) do
+      printItemLine(C_GONE, "[-GONE]", v.display, "  (was: " .. v.qty .. ")")
+    end
+    for _, v in ipairs(changed) do
+      local diff = v.currQty - v.prevQty
+      if diff < 0 then
+        printItemLine(C_DOWN, "[SOLD] ", v.display,
+          string.format("  %d -> %d  (%d sold)", v.prevQty, v.currQty, -diff))
+      else
+        printItemLine(C_NEW, "[+STCK]", v.display,
+          string.format("  %d -> %d  (+%d)", v.prevQty, v.currQty, diff))
+      end
+    end
+    if showAll then
+      for _, v in ipairs(same) do
+        printItemLine(C_NONE, "[  -- ]", v.display, "  (qty: " .. v.qty .. ")")
+      end
+    end
+  end
+
+  local totalUnique, totalQty = 0, 0
+  for k, v in pairs(curr) do
+    if not META_KEYS[k] then
+      totalUnique = totalUnique + 1
+      totalQty    = totalQty + v.qty
+    end
+  end
+
+  ColourNote(C_MAIN, "", string.format(
+    "  Unique: %d  |  Total qty: %d  |  +%d new  -%d gone  ~%d changed",
+    totalUnique, totalQty, #added, #removed, #changed))
+  ColourNote(C_MAIN, "", "----------------------------------------------")
+  ColourNote(C_MAIN, "", "")
+end
+
+local function printCompactSummary(prev, curr)
+  if next(prev) == nil then return end  -- first scan: [--] tags already inline
+
+  local added, removed = categoriseChanges(prev, curr)
+  if #added == 0 and #removed == 0 then return end
+
+  Note("")
+  for _, v in ipairs(added) do
+    printItemLine(C_NEW, "[+NEW] ", v.display, "  (qty: " .. v.qty .. ")")
+  end
+  for _, v in ipairs(removed) do
+    printItemLine(C_GONE, "[-GONE]", v.display, "  (was: " .. v.qty .. ")")
+  end
+  Note("")
+end
+
+-- ============================================================
+-- Trigger callbacks
+-- ============================================================
+
+function vtSendVendorInventory(name, line, wildcards)
+  Send(line)
+end
+
+function vtBeginVendor(name, line, wildcards)
+  if capturing or pendingName then vtFinalise() end
+  resetCaptureState()
+  EnableTriggerGroup("LotJVendorTrackerMeta", not compactMode)
+  EnableTriggerGroup("LotJVendorTrackerMetaCompact", compactMode)
+  -- Name/Room/Planet/carrying/footer triggers are in LotJVendorTrackerMeta;
+  -- in compact mode we need those too, just not the verbose credits trigger
+  if compactMode then
+    EnableTrigger("vtCaptureName",    true)
+    EnableTrigger("vtCaptureRoom",    true)
+    EnableTrigger("vtCapturePlanet",  true)
+    EnableTrigger("vtCarrying",       true)
+    EnableTrigger("vtVendorFooter",   true)
+  end
+end
+
+function vtCaptureName(name, line, wildcards)
+  pendingName = wildcards[1]
+  tryBuildKey()
+end
+
+function vtCaptureRoom(name, line, wildcards)
+  pendingRoom = wildcards[1]
+  tryBuildKey()
+end
+
+function vtCapturePlanet(name, line, wildcards)
+  pendingPlanet = wildcards[1]
+  tryBuildKey()
+end
+
+function vtCaptureCredits(name, line, wildcards)
+  pendingCredits = tonumber(wildcards[1])
+end
+
+function vtCaptureCreditsCompact(name, line, wildcards)
+  local curr = tonumber(wildcards[1]) or 0
+  pendingCredits = curr
+
+  -- currentKey is not built yet (Room/Planet not seen), so find snapshot by name prefix
+  local snap = nil
+  if pendingName then
+    local namePrefix = lkey(pendingName) .. "|"
+    for k, v in pairs(prevSnapshots) do
+      if k:sub(1, #namePrefix) == namePrefix then
+        snap = v
+        break
+      end
+    end
+  end
+
+  local prevCr   = snap and snap._credits  or 0
+  local lifetime = snap and snap._lifetime or 0
+  local isFirst  = (snap == nil)
+
+  local delta, newLifetime
+  if isFirst then
+    delta       = nil
+    newLifetime = curr
+  elseif curr >= prevCr then
+    delta       = curr - prevCr
+    newLifetime = lifetime + delta
+  else
+    delta       = curr
+    newLifetime = lifetime + delta
+  end
+
+  -- Reprint matching original &z/&C colour codes
+  ColourTell(RGBColourToName(colour_conversion["z"]), "", "Credits:")
+  ColourTell(RGBColourToName(colour_conversion["C"]), "", " " .. fmtNum(curr))
+  if delta and delta > 0 then
+    if curr < prevCr then
+      ColourTell(C_NONE, "", string.format("  (was %s, collected, +%s earned)",
+        fmtNum(prevCr), fmtNum(delta)))
+    else
+      ColourTell(C_NEW, "", "  (+" .. fmtNum(delta) .. ")")
+    end
+  end
+  ColourNote(C_NONE, "", "  |  Lifetime: " .. fmtNum(newLifetime))
+end
+
+function vtBeginItems(name, line, wildcards)
+  capturing = true
+  armItemTrigger()
+end
+
+function vtCaptureItemVerbose(name, line, wildcards, styles)
+  if not capturing then return end
+  local item = wildcards["item"] or ""
+  local qty  = tonumber(wildcards["qty"]) or 1
+  local plain = lkey(item)
+  if plain == "" then return end
+  storeItem(plain, qty, (styles and getStyledName(item, styles)) or item)
+end
+
+function vtCaptureItemCompact(name, line, wildcards, styles)
+  if not capturing then return end
+  local item = wildcards["item"] or ""
+  local qty  = tonumber(wildcards["qty"]) or 1
+  local plain = lkey(item)
+  if plain == "" then return end
+
+  local prev      = currentKey and prevSnapshots[currentKey] or nil
+  local prevEntry = prev and prev[plain] or nil
+  local isFirst   = (prev == nil or next(prev) == nil)
+
+  -- Best coloured display: prev snapshot > styles > plain text
+  local coloured
+  if prevEntry and prevEntry.display then
+    coloured = prevEntry.display
+  elseif styles then
+    coloured = getStyledName(item, styles) or item
+  else
+    coloured = item
+  end
+
+  storeItem(plain, qty, coloured)
+
+  -- Build change tag
+  local tag, tagColor
+  if isFirst or prevEntry == nil then
+    tag, tagColor = "[--]", C_NONE
+  else
+    local diff = qty - prevEntry.qty
+    if     diff < 0 then tag, tagColor = "[" .. diff .. "]",  C_DOWN
+    elseif diff > 0 then tag, tagColor = "[+" .. diff .. "]", C_NEW
+    end
+  end
+
+  -- Reprint line with right-justified tag
+  local visibleLen = 3 + #stripColours(coloured) + #(" (" .. qty .. ")")
+  local padLen     = LINE_WIDTH - visibleLen - (tag and #tag or 0)
+  if padLen < 1 then padLen = 1 end
+
+  ColourTell("white", "", "   ")
+  renderColourString(coloured)
+  ColourTell("white", "", " (" .. qty .. ")")
+
+  if tag then
+    ColourTell("white", "", string.rep(" ", padLen))
+    ColourNote(tagColor, "", tag)
+  else
+    Note("")
+  end
+end
+
+function vtEndVendors(name, line, wildcards)
+  if capturing then vtFinalise() else resetCaptureState() end
+  disableAllCapture()
+end
+
+-- ============================================================
+-- Finalise: run comparison and persist snapshot
+-- ============================================================
+
+function vtFinalise()
+  if not currentKey or not capturing then
+    resetCaptureState()
+    return
+  end
+
+  local prev = prevSnapshots[currentKey] or {}
+
+  -- Credits: presume that if credits decreased, the difference was collected
+  -- to zero and then earned back up. So delta = (prev - curr) treated as
+  -- collection + curr earned, otherwise simple curr - prev.
+  local prevCredits = prev._credits or 0
+  local prevLifetime = prev._lifetime or prevCredits
+  local currCredits = pendingCredits or prevCredits
+  local creditDelta = 0
+  local newLifetime = prevLifetime
+
+  if pendingCredits then
+    if currCredits >= prevCredits then
+      creditDelta = currCredits - prevCredits
+    else
+      -- Credits decreased: assume collected to 0, then earned curr
+      creditDelta = currCredits
+    end
+    newLifetime = prevLifetime + creditDelta
+  end
+
+  if compactMode then
+    printCompactSummary(prev, currScan)
+  else
+    printVerboseReport(currentDisplay, prev, currScan, false, prevCredits, currCredits, creditDelta, newLifetime)
+  end
+
+  if next(currScan) ~= nil or pendingCredits then
+    local snap = {
+      _display  = currentDisplay,
+      _credits  = currCredits,
+      _lifetime = newLifetime,
+    }
+    for k, v in pairs(currScan) do
+      snap[k] = { qty = v.qty, display = v.display }
+    end
+    prevSnapshots[currentKey] = snap
+    saveState()
+  end
+
+  resetCaptureState()
+end
+
+-- ============================================================
+-- Alias handler
+-- ============================================================
+
+local function printHelp()
+  ColourNote(C_MAIN, "", "")
+  ColourNote(C_MAIN, "", "-------- [" .. PLUGIN_NAME .. "] Help --------")
+  ColourNote(C_NONE, "", "  Checking any vendor inventory automatically saves a snapshot")
+  ColourNote(C_NONE, "", "  and shows changes since the last check.")
+  ColourNote(C_MAIN, "", "")
+  ColourNote(C_MAIN, "", "  Current mode: " .. (compactMode and "compact" or "verbose"))
+  ColourNote("white", "", "  vendortrack              - Full report including unchanged items.")
+  ColourNote("white", "", "  vendortrack compact      - Switch to compact (inline) mode.")
+  ColourNote("white", "", "  vendortrack verbose      - Switch to verbose (full report) mode.")
+  ColourNote("white", "", "  vendortrack clear        - Forget all saved snapshots.")
+  ColourNote("white", "", "  vendortrack help         - Show this help.")
+  ColourNote(C_MAIN, "", "---------------------------------------")
+  ColourNote(C_MAIN, "", "")
+end
+
+function vtAlias(name, line, wildcards)
+  local arg = lkey(wildcards[2] or "")
+
+  if arg == "compact" then
+    compactMode = true
+    saveState()
+    pluginPrefix(C_MAIN, "Compact mode ON.")
+
+  elseif arg == "verbose" then
+    compactMode = false
+    saveState()
+    pluginPrefix(C_MAIN, "Verbose mode ON.")
+
+  elseif arg == "clear" then
+    prevSnapshots = {}
+    resetCaptureState()
+    SetVariable("prevSnapshots", "")
+    pluginPrefix(C_MAIN, "All vendor snapshots cleared.")
+
+  elseif arg == "help" then
+    printHelp()
+
+  elseif arg == "" then
+    if next(prevSnapshots) == nil then
+      pluginPrefix(C_GONE, "No snapshots stored. Run 'vendor inventory #' first.")
+      return
+    end
+    for _, snap in pairs(prevSnapshots) do
+      printVerboseReport(snap._display or "Unknown vendor", snap, snap, true,
+        snap._credits or 0, snap._credits or 0, 0, snap._lifetime or 0)
+    end
+
+  else
+    pluginPrefix(C_GONE, "Unknown argument '" .. arg .. "'. Try 'vendortrack help'.")
+  end
+end
+
+-- ============================================================
+-- Plugin lifecycle
+-- ============================================================
+
+function OnPluginInstall()
+  loadState()
+  disableAllCapture()
+end
+
+function OnPluginEnable()
+  loadState()
+  disableAllCapture()
+end
+
+function OnPluginSaveState()
+  saveState()
+end
+
+]]>
+</script>
+
+</muclient>

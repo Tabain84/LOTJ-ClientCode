@@ -1,0 +1,293 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE muclient>
+<muclient>
+<plugin
+   name="LotJDualLog"
+   author="Tabain"
+   id="47a34718102b2317b15501b0"
+   language="Lua"
+   purpose="Writes a plain text log in parallel with MUSHclient's native log"
+   save_state="y"
+   date_written="2026-07-02"
+   requires="4.73"
+   version="1.0"
+   >
+<description trim="y">
+<![CDATA[
+LotJDualLog
+
+Writes an independent plain text log file while MUSHclient's built-in
+logger (World Properties > Logging) handles a separate log, normally
+set to HTML format. This lets you keep both a plain text log and an
+HTML log running at the same time, since MUSHclient's native logger
+only supports one file/format at a time.
+
+This plugin does NOT touch MUSHclient's built-in logging at all. Turn
+on "Log in HTML format" in World Properties > Logging yourself if you
+want the HTML side; this plugin only adds the plain text side.
+
+Output lines are captured via OnPluginLineReceived, which MUSHclient
+already delivers as plain text with all colour/style codes stripped,
+so no conversion work is needed.
+
+Everything for one character goes into a single log file (no per-day
+splitting, but one file per character), stored in MUSHclient's log
+files folder:
+  <log files folder>\duallog_<charactername>.txt
+
+Typed commands are never logged, only MUD output.
+
+Commands:
+  duallog                - show current status
+  duallog on             - enable plain text logging
+  duallog off            - disable plain text logging
+  duallog timestamps on  - prefix each output line with a time stamp
+  duallog timestamps off - no time stamps
+  duallog help           - show this help
+]]>
+</description>
+
+</plugin>
+
+<!--  Triggers  -->
+
+<triggers>
+</triggers>
+
+<!--  Aliases  -->
+
+<aliases>
+  <alias
+   name="duallog"
+   script="duallog_alias"
+   match="^duallog(\s+(.*))?$"
+   enabled="y"
+   regexp="y"
+   ignore_case="y"
+   sequence="100"
+  >
+  </alias>
+</aliases>
+
+<!--  Timers  -->
+
+<timers>
+</timers>
+
+<!--  Script  -->
+
+<script>
+<![CDATA[
+
+local C_STORED = "lime"
+local C_INFO   = "white"
+local C_DIM    = "gray"
+local C_WARN   = "orange"
+local C_ERR    = "red"
+
+local enabled        = true
+local logTimestamps  = true
+
+local currentChar    = ""
+local logFile        = nil
+local logFilePath    = ""
+
+-- ---------------------------------------------------------------------------
+-- Helpers
+-- ---------------------------------------------------------------------------
+
+local function hr()
+  ColourNote(C_DIM, "", string.rep("-", 60))
+end
+
+local function timeStamp()
+  return os.date("%H:%M:%S")
+end
+
+local function logDir()
+  -- MUSHclient's log files folder (World Properties > Logging default path)
+  return GetInfo(58)
+end
+
+local function buildLogPath()
+  local charPart = (currentChar ~= "" and currentChar or "unknown")
+  return logDir() .. "duallog_" .. charPart .. ".txt"
+end
+
+local function closeLogFile()
+  if logFile then
+    logFile:close()
+    logFile = nil
+  end
+end
+
+local function openLogFile()
+  closeLogFile()
+  logFilePath = buildLogPath()
+  local f, err = io.open(logFilePath, "a")
+  if not f then
+    ColourNote(C_ERR, "", "[DualLog] Could not open log file: " .. tostring(err))
+    logFile = nil
+    return
+  end
+  logFile = f
+  logFile:write("\n=== Log opened " .. os.date("%Y-%m-%d %H:%M:%S") .. " ===\n")
+  logFile:flush()
+end
+
+local function ensureLogFile()
+  if not enabled then return end
+  if not logFile then
+    openLogFile()
+  end
+end
+
+local function writeLine(prefix, text)
+  if not enabled then return end
+  ensureLogFile()
+  if not logFile then return end
+  if prefix and prefix ~= "" then
+    logFile:write(prefix .. text .. "\n")
+  else
+    logFile:write(text .. "\n")
+  end
+  logFile:flush()
+end
+
+-- ---------------------------------------------------------------------------
+-- Status / help
+-- ---------------------------------------------------------------------------
+
+local function showStatus()
+  hr()
+  ColourNote(C_INFO, "", "LotJDualLog status:")
+  ColourNote(C_DIM, "", "  Logging enabled : " .. (enabled and "ON" or "OFF"))
+  ColourNote(C_DIM, "", "  Time stamps     : " .. (logTimestamps and "ON" or "OFF"))
+  ColourNote(C_DIM, "", "  Character       : " .. (currentChar ~= "" and currentChar or "(unknown, waiting for MSDP)"))
+  ColourNote(C_DIM, "", "  Log file        : " .. (logFile and logFilePath or "(not open)"))
+  hr()
+end
+
+local function showHelp()
+  hr()
+  ColourNote(C_INFO, "", "LotJDualLog commands:")
+  ColourNote(C_DIM, "", "  duallog                - show current status")
+  ColourNote(C_DIM, "", "  duallog on             - enable plain text logging")
+  ColourNote(C_DIM, "", "  duallog off            - disable plain text logging")
+  ColourNote(C_DIM, "", "  duallog timestamps on  - prefix output lines with a time stamp")
+  ColourNote(C_DIM, "", "  duallog timestamps off - no time stamps")
+  ColourNote(C_DIM, "", "  duallog help           - show this help")
+  ColourNote(C_DIM, "", "Note: this plugin does not touch MUSHclient's own logging.")
+  ColourNote(C_DIM, "", "Turn on \"Log in HTML format\" in World Properties > Logging")
+  ColourNote(C_DIM, "", "yourself if you want an HTML log running alongside this one.")
+  ColourNote(C_DIM, "", "Typed commands are never logged, only MUD output.")
+  hr()
+end
+
+-- ---------------------------------------------------------------------------
+-- Alias handler
+-- ---------------------------------------------------------------------------
+
+function duallog_alias(name, line, wildcards)
+  local arg = Trim(wildcards[2] or ""):lower()
+
+  if arg == "" then
+    showStatus()
+  elseif arg == "help" then
+    showHelp()
+  elseif arg == "on" then
+    enabled = true
+    ensureLogFile()
+    ColourNote(C_STORED, "", "[DualLog] Plain text logging ENABLED.")
+  elseif arg == "off" then
+    enabled = false
+    closeLogFile()
+    ColourNote(C_WARN, "", "[DualLog] Plain text logging DISABLED.")
+  elseif arg == "timestamps on" then
+    logTimestamps = true
+    ColourNote(C_STORED, "", "[DualLog] Time stamps: ON.")
+  elseif arg == "timestamps off" then
+    logTimestamps = false
+    ColourNote(C_WARN, "", "[DualLog] Time stamps: OFF.")
+  else
+    ColourNote(C_ERR, "", "[DualLog] Unknown option: " .. arg)
+    showHelp()
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Output capture (MUD output only, never typed commands)
+-- ---------------------------------------------------------------------------
+
+function OnPluginLineReceived(text)
+  if not enabled then return end
+  local prefix = logTimestamps and ("[" .. timeStamp() .. "] ") or ""
+  writeLine(prefix, text)
+end
+
+-- ---------------------------------------------------------------------------
+-- Character namespacing (MSDP CHARACTERNAME, same pattern as other LotJ plugins)
+-- ---------------------------------------------------------------------------
+
+function OnPluginBroadcast(msg, id, name, text)
+  if msg == 91 and text == "CHARACTERNAME" then
+    local ok, helper = pcall(dofile, GetPluginInfo("b3aae34498d5bf19b5b2e2af", 20) .. "LotJMSDPHelper.lua")
+    local c = ""
+    if getmsdp then
+      c = (getmsdp("CHARACTERNAME") or ""):lower()
+    end
+    if c ~= "" and c ~= currentChar then
+      currentChar = c
+      if enabled then
+        openLogFile()
+      end
+    end
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Plugin lifecycle
+-- ---------------------------------------------------------------------------
+
+function OnPluginInstall()
+  local v = GetVariable("dl_enabled")
+  if v ~= nil then enabled = (v == "1") end
+
+  v = GetVariable("dl_logTimestamps")
+  if v ~= nil then logTimestamps = (v == "1") end
+
+  -- Try to get character name immediately in case MSDP is already live
+  local ok, helper = pcall(dofile, GetPluginInfo("b3aae34498d5bf19b5b2e2af", 20) .. "LotJMSDPHelper.lua")
+  if getmsdp then
+    local c = (getmsdp("CHARACTERNAME") or ""):lower()
+    if c ~= "" then currentChar = c end
+  end
+
+  if enabled and IsConnected() then
+    openLogFile()
+  end
+end
+
+function OnPluginConnect()
+  if enabled then
+    openLogFile()
+  end
+end
+
+function OnPluginDisconnect()
+  closeLogFile()
+end
+
+function OnPluginClose()
+  closeLogFile()
+end
+
+function OnPluginSaveState()
+  SetVariable("dl_enabled", enabled and "1" or "0")
+  SetVariable("dl_logTimestamps", logTimestamps and "1" or "0")
+end
+
+]]>
+</script>
+
+</muclient>

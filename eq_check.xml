@@ -1,0 +1,166 @@
+<?xml version="1.0" encoding="iso-8859-1"?>
+<!DOCTYPE muclient>
+
+<muclient>
+<plugin
+   name="EQ_Condition_Check"
+   author="Tabain"
+   id="601088555ffbfe17c77c1c73"
+   language="Lua"
+   purpose="Adds 'eqcheck' command to list worn items not at superb condition"
+   date_written="2024-01-01"
+   requires="4.00"
+   version="1.0"
+>
+</plugin>
+
+<!--  Script  -->
+
+<script>
+<![CDATA[
+
+local capturing = false
+local captured = {}
+
+function DoEqCheck()
+  capturing = true
+  captured = {}
+  EnableTrigger("eq_check_header", true)
+  EnableTrigger("eq_check_line", true)
+  EnableTrigger("eq_check_end", true)
+  Send("eq")
+end
+
+function EqCheckAlias(name, line, wildcards)
+  DoEqCheck()
+end
+
+function CaptureEqHeader(name, line, wildcards, styles)
+  captured = {}
+end
+
+function CaptureEqLine(name, line, wildcards, styles)
+  local condition = line:match("%((%a[%a%s]-)%)%s*$")
+  if condition then
+    condition = condition:lower()
+    local known_conditions = {
+      "destroyed", "very poor", "poor", "very bad", "bad",
+      "average", "good", "very good", "excellent", "superb"
+    }
+    for _, c in ipairs(known_conditions) do
+      if condition == c then
+        if condition ~= "superb" then
+          table.insert(captured, { styles = styles, condition = condition })
+        end
+        break
+      end
+    end
+  end
+end
+
+function CaptureEqEnd(name, line, wildcards, styles)
+  capturing = false
+  EnableTrigger("eq_check_header", false)
+  EnableTrigger("eq_check_line", false)
+  EnableTrigger("eq_check_end", false)
+  ShowNonSuperb()
+end
+
+function ShowNonSuperb()
+  if #captured == 0 then
+    ColourNote("cyan", "", "[ EQ Check ] All worn items are at superb condition.")
+    return
+  end
+
+  ColourNote("yellow", "", "[ EQ Check ] Items NOT at superb condition:")
+  ColourNote("yellow", "", string.rep("-", 60))
+
+  for _, entry in ipairs(captured) do
+    if entry.styles and #entry.styles > 0 then
+      for _, s in ipairs(entry.styles) do
+        ColourTell(RGBColourToName(s.textcolour), RGBColourToName(s.backcolour), s.text)
+      end
+      Note("")
+    else
+      local r, g, b = ConditionColor(entry.condition)
+      ColourNote(r, g, b, "", "")
+    end
+  end
+
+  ColourNote("yellow", "", string.rep("-", 60))
+  ColourNote("yellow", "", string.format("[ EQ Check ] %d item(s) need attention.", #captured))
+end
+
+function ConditionColor(condition)
+  local colors = {
+    ["destroyed"]  = {255, 0,   0},
+    ["very poor"]  = {255, 50,  0},
+    ["poor"]       = {255, 100, 0},
+    ["very bad"]   = {255, 140, 0},
+    ["bad"]        = {255, 180, 0},
+    ["average"]    = {255, 220, 50},
+    ["good"]       = {200, 255, 80},
+    ["very good"]  = {150, 255, 150},
+    ["excellent"]  = {100, 255, 200},
+  }
+  local c = colors[condition]
+  if c then return c[1], c[2], c[3] end
+  return 255, 255, 255
+end
+
+]]>
+</script>
+
+<!--  Aliases  -->
+
+<aliases>
+  <alias
+    match="eqcheck"
+    enabled="y"
+    script="EqCheckAlias"
+    sequence="100"
+    send_to="12"
+  >
+  </alias>
+</aliases>
+
+<!--  Triggers  -->
+
+<triggers>
+  <trigger
+    name="eq_check_header"
+    match="You are using:"
+    enabled="n"
+    script="CaptureEqHeader"
+    sequence="100"
+    omit_from_output="y"
+    omit_from_log="y"
+  >
+  </trigger>
+
+  <trigger
+    name="eq_check_line"
+    match="^\s*<.+>"
+    enabled="n"
+    script="CaptureEqLine"
+    sequence="100"
+    regexp="y"
+    omit_from_output="y"
+    omit_from_log="y"
+  >
+  </trigger>
+
+  <trigger
+    name="eq_check_end"
+    match="^$"
+    enabled="n"
+    script="CaptureEqEnd"
+    sequence="100"
+    regexp="y"
+    omit_from_output="y"
+    omit_from_log="y"
+  >
+  </trigger>
+</triggers>
+
+</muclient>

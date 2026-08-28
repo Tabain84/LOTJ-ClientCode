@@ -1,0 +1,421 @@
+<?xml version="1.0" encoding="iso-8859-1" ?>
+<!DOCTYPE muclient>
+<muclient>
+<plugin name="LotJMedpac" author="Tabain" id="a7f3c291084e6b2d5e9f1c83" language="Lua" purpose="Automates medpac crafting" save_state="y" requires="4.40" version="1.0">
+<description trim="y">
+<![CDATA[
+LotJ Medpac Crafter
+===================
+Medpacs require: a drink container, a fabric, and a durasteel.
+Crafting command: makemedpac <name>
+
+--- SETUP COMMANDS ---
+
+medpac setdrink <keyword>
+  Set the keyword for the drink container ingredient.
+  Example: medpac setdrink canteen
+
+medpac setfabric <keyword>
+  Set the keyword for the fabric ingredient.
+  Example: medpac setfabric fabric
+
+medpac setdura <keyword>
+  Set the keyword for the durasteel ingredient.
+  Example: medpac setdura durasteel
+
+medpac setname <namestring>
+  Set the name string passed to makemedpac.
+  Example: medpac setname medpac
+
+medpac setget <commands>
+  Set the command(s) to run to fetch ingredients (e.g. get all from crate).
+  Use | to separate multiple commands.
+  Example: medpac setget get 25.drink crate|get 25.fabric crate|get 25.dura crate
+
+medpac setput <command>
+  Set the command to run when the batch of 25 is done (e.g. put all in crate).
+  Example: medpac setput put all medpac bag
+
+--- RUN COMMANDS ---
+
+medpac start
+  Begin an automated crafting run. Grabs 25 of each ingredient, crafts 25
+  medpacs (emptying the drink container before each one), then runs the put
+  command and loops back to grab more. Continues until stopped.
+
+medpac stop
+  Stop the automation after the current craft finishes.
+
+medpac status
+  Show current settings and whether automation is running.
+]]>
+</description>
+</plugin>
+
+<include name="constants.lua" />
+
+<triggers>
+  <!-- Fires when a medpac is successfully crafted -->
+  <trigger name="MedpacDone"
+           script="onMedpacDone"
+           match="^You finish your work and examine your new, organized medical kit\.$"
+           regexp="y"
+           enabled="n"
+           group="AutoMedpac"
+           sequence="100" />
+  <!-- Out of materials triggers -->
+  <trigger name="MedpacNoLiquid"
+           script="onMedpacOutOfMats"
+           match="^You will need an empty liquid container to help dress wounds\.$"
+           regexp="y"
+           enabled="n"
+           group="AutoMedpac"
+           sequence="100" />
+  <trigger name="MedpacNoDura"
+           script="onMedpacOutOfMats"
+           match="^You will need durasteel for the casing\.$"
+           regexp="y"
+           enabled="n"
+           group="AutoMedpac"
+           sequence="100" />
+  <trigger name="MedpacNoCloth"
+           script="onMedpacOutOfMats"
+           match="^You will need cloth for bandages\.$"
+           regexp="y"
+           enabled="n"
+           group="AutoMedpac"
+           sequence="100" />
+</triggers>
+
+<timers>
+  <timer name="MedpacTick"
+         script="mpTick"
+         second="0.4"
+         enabled="n" />
+</timers>
+
+<aliases>
+  <alias name="MedpacCmd"
+         script="medpacCommand"
+         match="^medpac\s+(.+)$"
+         enabled="y"
+         regexp="y"
+         ignore_case="y"
+         sequence="100" />
+</aliases>
+
+<script>
+<![CDATA[
+
+-- ============================================================
+--  Persistent settings (saved between sessions)
+-- ============================================================
+cfg = {
+  drinkKeyword  = GetVariable("drinkKeyword")  or "drink",
+  fabricKeyword = GetVariable("fabricKeyword") or "fabric",
+  duraKeyword   = GetVariable("duraKeyword")   or "durasteel",
+  medpacName    = GetVariable("medpacName")    or "medpac",
+  getCmd        = GetVariable("getCmd")        or "",
+  putCmd        = GetVariable("putCmd")        or "",
+  verbose       = (GetVariable("verbose") ~= "false"),  -- default on
+  batchSize     = tonumber(GetVariable("batchSize")) or 25,
+}
+
+-- ============================================================
+--  Runtime state
+-- ============================================================
+local running       = false
+local craftCount    = 0      -- how many made this batch
+
+-- ============================================================
+--  Helpers
+-- ============================================================
+
+local function cfgSave()
+  SetVariable("drinkKeyword",  cfg.drinkKeyword)
+  SetVariable("fabricKeyword", cfg.fabricKeyword)
+  SetVariable("duraKeyword",   cfg.duraKeyword)
+  SetVariable("medpacName",    cfg.medpacName)
+  SetVariable("getCmd",        cfg.getCmd)
+  SetVariable("putCmd",        cfg.putCmd)
+  SetVariable("verbose",       tostring(cfg.verbose))
+  SetVariable("batchSize",     tostring(cfg.batchSize))
+end
+
+local function info(msg)
+  if cfg.verbose then
+    ColourNote("cyan", "", "[Medpac] " .. tostring(msg))
+  end
+end
+
+local function warn(msg)
+  ColourNote("orange", "", "[Medpac] " .. tostring(msg))
+end
+
+-- ============================================================
+--  Command queue + tick timer
+--  All sends go into cmdQueue. The tick timer fires every 0.4s,
+--  pops one entry, and either Send()s it or calls a function.
+--  Entries are either:
+--    { type="send", cmd="..." }
+--    { type="call", fn=someFunction }
+-- ============================================================
+
+local cmdQueue = {}
+
+local function queueSend(cmd)
+  cmdQueue[#cmdQueue + 1] = { type="send", cmd=cmd }
+end
+
+local function queueCall(fn)
+  cmdQueue[#cmdQueue + 1] = { type="call", fn=fn }
+end
+
+local function queueMulti(cmdStr)
+  if not cmdStr or cmdStr == "" then return end
+  for c in cmdStr:gmatch("[^|]+") do
+    queueSend(Trim(c))
+  end
+end
+
+function mpTick(name)
+  if #cmdQueue == 0 then
+    EnableTimer("MedpacTick", false)
+    return
+  end
+  local entry = table.remove(cmdQueue, 1)
+  if entry.type == "send" then
+    Send(entry.cmd)
+  elseif entry.type == "call" then
+    entry.fn()
+  end
+end
+
+local function startQueue()
+  EnableTimer("MedpacTick", true)
+end
+
+-- ============================================================
+--  Core crafting logic
+-- ============================================================
+
+local function craftOne()
+  if not running then return end
+  queueSend("empty " .. cfg.drinkKeyword)
+  queueSend("makemedpac " .. cfg.medpacName)
+  startQueue()
+end
+
+local function startBatch()
+  craftCount = 0
+  info(string.format("Fetching ingredients (%s, %s, %s)...",
+    cfg.drinkKeyword, cfg.fabricKeyword, cfg.duraKeyword))
+  queueMulti(cfg.getCmd)
+  queueCall(craftOne)
+  startQueue()
+end
+
+-- ============================================================
+--  Trigger callbacks
+-- ============================================================
+
+function onMedpacDone(name, line, args)
+  if not running then return end
+  craftCount = craftCount + 1
+  info(string.format("Medpac %d/%d complete.", craftCount, cfg.batchSize))
+
+  if craftCount >= cfg.batchSize then
+    info("Batch complete! Depositing and looping...")
+    queueMulti(cfg.putCmd)
+    queueCall(startBatch)
+    startQueue()
+  else
+    craftOne()
+  end
+end
+
+function onMedpacOutOfMats(name, line, args)
+  if not running then return end
+  running = false
+  cmdQueue = {}
+  EnableTimer("MedpacTick", false)
+  EnableTriggerGroup("AutoMedpac", false)
+  ColourNote("orange", "", "[Medpac] OUT OF MATERIALS: " .. line)
+  ColourNote("orange", "", string.format("[Medpac] Automation stopped. Made %d this batch.", craftCount))
+  if cfg.putCmd ~= "" then
+    ColourNote("orange", "", "[Medpac] Depositing what was made...")
+    local cmds = {}
+    for c in cfg.putCmd:gmatch("[^|]+") do
+      cmds[#cmds + 1] = Trim(c)
+    end
+    for i, c in ipairs(cmds) do
+      queueSend(c)
+    end
+    EnableTimer("MedpacTick", true)
+  end
+end
+-- ============================================================
+
+function medpacCommand(name, line, args)
+  local input = Trim(args[1])
+  -- split into verb + rest
+  local verb, rest = input:match("^(%S+)%s*(.*)$")
+  verb = verb:lower()
+
+  -- ---- user-facing commands ----
+
+  if verb == "setdrink" then
+    if rest == "" then warn("Usage: medpac setdrink <keyword>") return end
+    cfg.drinkKeyword = rest
+    cfgSave()
+    info("Drink keyword set to: " .. rest)
+
+  elseif verb == "setfabric" then
+    if rest == "" then warn("Usage: medpac setfabric <keyword>") return end
+    cfg.fabricKeyword = rest
+    cfgSave()
+    info("Fabric keyword set to: " .. rest)
+
+  elseif verb == "setdura" then
+    if rest == "" then warn("Usage: medpac setdura <keyword>") return end
+    cfg.duraKeyword = rest
+    cfgSave()
+    info("Durasteel keyword set to: " .. rest)
+
+  elseif verb == "setname" then
+    if rest == "" then warn("Usage: medpac setname <namestring>") return end
+    cfg.medpacName = rest
+    cfgSave()
+    info("Medpac name set to: " .. rest)
+
+  elseif verb == "setget" then
+    if rest == "" then warn("Usage: medpac setget <cmd>|<cmd>...") return end
+    cfg.getCmd = rest
+    cfgSave()
+    info("Get command(s) set to: " .. rest)
+
+  elseif verb == "setput" then
+    if rest == "" then warn("Usage: medpac setput <cmd>") return end
+    cfg.putCmd = rest
+    cfgSave()
+    info("Put command set to: " .. rest)
+
+  elseif verb == "start" then
+    -- Validate config before starting
+    local errors = {}
+    if cfg.drinkKeyword  == "" then errors[#errors+1] = "drinkKeyword (medpac setdrink)"   end
+    if cfg.fabricKeyword == "" then errors[#errors+1] = "fabricKeyword (medpac setfabric)" end
+    if cfg.duraKeyword   == "" then errors[#errors+1] = "duraKeyword (medpac setdura)"     end
+    if cfg.medpacName    == "" then errors[#errors+1] = "medpacName (medpac setname)"      end
+    if cfg.getCmd        == "" then errors[#errors+1] = "getCmd (medpac setget)"           end
+    if cfg.putCmd        == "" then errors[#errors+1] = "putCmd (medpac setput)"           end
+    if #errors > 0 then
+      warn("Cannot start - the following settings are empty:")
+      for _, e in ipairs(errors) do
+        ColourNote("orange","","  - " .. e)
+      end
+      return
+    end
+
+    running = true
+    EnableTriggerGroup("AutoMedpac", true)
+    info("Medpac automation STARTED. Type 'medpac stop' to halt.")
+    startBatch()
+
+  elseif verb == "stop" then
+    running = false
+    cmdQueue = {}
+    EnableTimer("MedpacTick", false)
+    EnableTriggerGroup("AutoMedpac", false)
+    info(string.format("Medpac automation STOPPED. Made %d this batch.", craftCount))
+
+  elseif verb == "status" then
+    ColourNote("cyan","","[Medpac] ===== Current Settings =====")
+    ColourNote("white","",string.format("  Drink keyword  : %s", cfg.drinkKeyword))
+    ColourNote("white","",string.format("  Fabric keyword : %s", cfg.fabricKeyword))
+    ColourNote("white","",string.format("  Dura keyword   : %s", cfg.duraKeyword))
+    ColourNote("white","",string.format("  Medpac name    : %s", cfg.medpacName))
+    ColourNote("white","",string.format("  Get command(s) : %s", cfg.getCmd))
+    ColourNote("white","",string.format("  Put command    : %s", cfg.putCmd))
+    ColourNote("white","",string.format("  Batch size     : %d", cfg.batchSize))
+    ColourNote("white","",string.format("  Running        : %s", tostring(running)))
+    ColourNote("white","",string.format("  Batch count    : %d / %d", craftCount, cfg.batchSize))
+    ColourNote("white","",string.format("  Verbose msgs   : %s", cfg.verbose and "on" or "off"))
+
+  elseif verb == "resume" then
+    if not running then
+      warn("Automation is not running. Use 'medpac start' to begin.")
+      return
+    end
+    ColourNote("cyan", "", "[Medpac] Resuming from craft " .. craftCount + 1 .. " of " .. cfg.batchSize .. "...")
+    craftOne()
+
+  elseif verb == "setbatch" then
+    local n = tonumber(rest)
+    if not n or n < 1 then warn("Usage: medpac setbatch <number>  (must be a positive number)") return end
+    cfg.batchSize = math.floor(n)
+    cfgSave()
+    info("Batch size set to: " .. cfg.batchSize)
+
+  elseif verb == "verbose" then
+    cfg.verbose = not cfg.verbose
+    cfgSave()
+    -- Always print this one regardless of the flag
+    ColourNote("cyan", "", "[Medpac] Automated messages " .. (cfg.verbose and "ON" or "OFF") .. ".")
+
+  elseif verb == "help" then
+    ColourNote("cyan",  "", "===========================================")
+    ColourNote("cyan",  "", "  LotJ Medpac Crafter - Help")
+    ColourNote("cyan",  "", "===========================================")
+    ColourNote("yellow","", "--- Setup Commands ---")
+    ColourNote("white", "", "  medpac setdrink <keyword>")
+    ColourNote("silver","", "    Keyword for the drink container ingredient.")
+    ColourNote("white", "", "  medpac setfabric <keyword>")
+    ColourNote("silver","", "    Keyword for the fabric ingredient.")
+    ColourNote("white", "", "  medpac setdura <keyword>")
+    ColourNote("silver","", "    Keyword for the durasteel ingredient.")
+    ColourNote("white", "", "  medpac setname <namestring>")
+    ColourNote("silver","", "    Name string passed to makemedpac.")
+    ColourNote("white", "", "  medpac setget <cmd>|<cmd>|...")
+    ColourNote("silver","", "    Command(s) to fetch ingredients. Use | to separate multiple.")
+    ColourNote("silver","", "    Example: medpac setget get 25.canteen crate|get 25.fabric crate|get 25.dura crate")
+    ColourNote("white", "", "  medpac setbatch <number>")
+    ColourNote("silver","", "    How many medpacs to craft per batch before depositing and looping. Default: 25.")
+    ColourNote("white", "", "  medpac setput <cmd>")
+    ColourNote("silver","", "    Command to deposit finished medpacs after each batch.")
+    ColourNote("silver","", "    Example: medpac setput put all medpac bag")
+    ColourNote("yellow","", "--- Run Commands ---")
+    ColourNote("white", "", "  medpac start")
+    ColourNote("silver","", "    Begin automation: grab ingredients, craft batch, deposit, repeat.")
+    ColourNote("white", "", "  medpac resume")
+    ColourNote("silver","", "    Resume after an interruption (e.g. comlink). Picks up at the current craft count without re-fetching ingredients.")
+    ColourNote("white", "", "  medpac stop")
+    ColourNote("silver","", "    Stop the automation and clear the queue.")
+    ColourNote("white", "", "  medpac status")
+    ColourNote("silver","", "    Show all current settings and batch progress.")
+    ColourNote("white", "", "  medpac verbose")
+    ColourNote("silver","", "    Toggle automated status messages on or off.")
+    ColourNote("white", "", "  medpac help")
+    ColourNote("silver","", "    Show this help text.")
+    ColourNote("cyan",  "", "===========================================")
+
+  else
+    warn("Unknown command '" .. verb .. "'. Type 'medpac help' for a list of commands.")
+  end
+end
+
+-- ============================================================
+--  Lifecycle
+-- ============================================================
+
+function OnPluginSaveState()
+  cfgSave()
+end
+
+function OnPluginInstall()
+end
+
+]]>
+</script>
+
+</muclient>

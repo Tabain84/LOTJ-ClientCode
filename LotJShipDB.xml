@@ -1,0 +1,2500 @@
+<?xml version="1.0" encoding="iso-8859-1" ?>
+<!DOCTYPE muclient>
+<muclient>
+<plugin name="LotJShipDB" author="Tabain" id="50533e1c5799d6120d6c6f92" language="Lua" purpose="LotJ Ship Database" save_state="y" requires="4.73" version="2.0">
+<description trim="y">
+<![CDATA[
+LotJShipDB
+Tracks ships, owners, and last known locations.
+
+Data is captured automatically from:
+  - locateship results
+  - Landing pad room descriptions (toggle with: shipdb scan)
+
+Type 'shipdb help' for a full command list.
+]]>
+</description>
+</plugin>
+
+<!--  Get our standard constants  -->
+<include name="constants.lua" />
+
+<!--  Triggers  -->
+<triggers>
+
+  <!-- Locate: fires first, enables capture group -->
+  <trigger name="LocateSuccess"
+    match="^You manage to locate a record on the target vessel\.\.\.$"
+    script="locateBegin"
+    enabled="y"
+    regexp="y"
+    group="ShipDBLocate"
+    sequence="100" />
+
+  <!-- Ship Information: YT-1300 Light Freighter 'Stardrift' -->
+  <trigger name="LocateShipInfo"
+    match="^Ship Information\: (?P&lt;shiptype&gt;.+) '(?P&lt;shipname&gt;.+)'$"
+    script="locateShipInfo"
+    enabled="n"
+    regexp="y"
+    group="ShipDBLocateCapture"
+    sequence="100" />
+
+  <!-- Ship Owner: Joran -->
+  <trigger name="LocateShipOwner"
+    match="^Ship Owner\: (?P&lt;owner&gt;.+)$"
+    script="locateShipOwner"
+    enabled="n"
+    regexp="y"
+    group="ShipDBLocateCapture"
+    sequence="100" />
+
+  <!-- Location: (blank = docked, inline text = space/hyperspace) -->
+  <trigger name="LocateShipLocation"
+    match="^Location\:\s*(?P&lt;inline&gt;.*)$"
+    script="locateShipLocation"
+    enabled="n"
+    regexp="y"
+    group="ShipDBLocateCapture"
+    sequence="100" />
+
+  <!--  Dock: Orbital Station :: Tatooine  (indented) -->
+  <trigger name="LocateShipDock"
+    match="^\s+Dock\:\s*(?P&lt;dock&gt;.+)$"
+    script="locateShipDock"
+    enabled="n"
+    regexp="y"
+    group="ShipDBLocateCapture"
+    sequence="100" />
+
+  <!--  Planet: Tatooine  (indented) -->
+  <trigger name="LocateShipPlanet"
+    match="^\s+Planet\:\s*(?P&lt;planet&gt;.+)$"
+    script="locateShipPlanet"
+    enabled="n"
+    regexp="y"
+    group="ShipDBLocateCapture"
+    sequence="100" />
+
+  <!-- Blank line ends locate block -->
+  <trigger name="LocateEnd"
+    match="^$"
+    script="locateEnd"
+    enabled="n"
+    regexp="y"
+    group="ShipDBLocateCapture"
+    sequence="100" />
+
+  <!-- Room scan: "Obvious exits:" line STARTS ship list capture.
+       Ships are listed AFTER this line, not before.               -->
+  <trigger name="ShipDBExitsLine"
+    match="^Obvious exits\:\s*$"
+    script="roomExitsLine"
+    enabled="n"
+    regexp="y"
+    group="ShipDBScan"
+    sequence="100" />
+
+  <!-- Window view header: "Through the transparisteel windows you see:" -->
+  <trigger name="ShipDBWindowStart"
+    match="^Through the transparisteel windows you see\:$"
+    script="roomWindowStart"
+    enabled="n"
+    regexp="y"
+    group="ShipDBScan"
+    sequence="100" />
+
+  <!-- Window room header line: "Platform 327 | Cloud City"
+       The full line is the room name; planet comes from MSDP as normal.
+       Captured only when windowPending is true (set by above trigger). -->
+  <trigger name="ShipDBWindowRoom"
+    match="^(?P&lt;roomtitle&gt;.+)$"
+    script="roomWindowHeader"
+    enabled="n"
+    regexp="y"
+    keep_evaluating="y"
+    group="ShipDBScan"
+    sequence="100" />
+
+  <!-- Ship type + name(s) line: "YT-1300 Light Freighter: Stardrift, Wanderer"
+       Matches any line containing ": " where the left side looks like a ship type.
+       keep_evaluating so other triggers still fire on the same line.              -->
+  <trigger name="ShipDBShipLine"
+    match="^(?P&lt;shiptype&gt;[A-Za-z0-9][A-Za-z0-9 '\-]+)\: (?P&lt;names&gt;.+)$"
+    script="roomShipLine"
+    enabled="n"
+    regexp="y"
+    omit_from_output="y"
+    keep_evaluating="y"
+    group="ShipDBShipLines"
+    sequence="100" />
+
+  <!-- Continuation line: indented names that overflow from previous ship type line
+       e.g. "  SLF17TF" or "  Wild God, YT2460TFS"                                -->
+  <trigger name="ShipDBContinue"
+    match="^  (?P&lt;names&gt;[^ ].+)$"
+    script="roomContinueLine"
+    enabled="n"
+    regexp="y"
+    omit_from_output="y"
+    keep_evaluating="y"
+    group="ShipDBShipLines"
+    sequence="100" />
+
+  <!-- A blank line ends the ship list -->
+  <trigger name="ShipDBRoomEnd"
+    match="^$"
+    script="roomScanEnd"
+    enabled="n"
+    regexp="y"
+    group="ShipDBShipLines"
+    sequence="100" />
+
+  <trigger name="ShipDBCapacityEnd"
+    match="^Ship Capacity:"
+    script="roomScanEnd"
+    enabled="n"
+    regexp="y"
+    keep_evaluating="y"
+    group="ShipDBShipLines"
+    sequence="99" />
+
+  <!-- Watch list: always active when ships are being watched -->
+  <trigger name="ShipDBWatchTrigger"
+    match="NOMATCH_PLACEHOLDER"
+    script="onWatchTrigger"
+    enabled="n"
+    regexp="y"
+    omit_from_output="y"
+    keep_evaluating="y"
+    sequence="50" />
+
+</triggers>
+
+<!--  Aliases  -->
+<aliases>
+  <!-- All subcommands at sequence 99 so they match before the filter fallback -->
+  <alias name="ShipDBFind"        script="cmdFind"        match="^shipdb\s+find(\s+(?P&lt;name&gt;.*))?$"                               enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBOwner"       script="cmdOwner"       match="^shipdb\s+owner(\s+(?P&lt;owner&gt;.*))?$"                             enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBHistory"     script="cmdHistory"     match="^shipdb\s+history(\s+(?P&lt;name&gt;.*))?$"                            enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBType"        script="cmdType"        match="^shipdb\s+type(\s+(?P&lt;type&gt;.*))?$"                               enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBPrune"       script="cmdPruneStale"   match="^shipdb\s+prunestale$"                                                    enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBStale"       script="cmdStale"       match="^shipdb\s+stale$"                                                       enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBSort"        script="cmdSort"        match="^shipdb\s+sort(\s+(?P&lt;field&gt;.*))?$"                              enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBAdd"         script="cmdAdd"         match="^shipdb\s+add(\s+(?P&lt;args&gt;.*))?$"                                enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBDel"         script="cmdDel"         match="^shipdb\s+del(\s+(?P&lt;name&gt;.*))?$"                                enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBClear"       script="cmdClear"       match="^shipdb\s+clear$"                                                       enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBScan"        script="cmdScan"        match="^shipdb\s+scan$"                                                        enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBMerge"       script="cmdMerge"       match="^shipdb\s+merge\s+'(?P&lt;src&gt;[^']+)'\s+'(?P&lt;dst&gt;[^']+)'$"  enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBSetOwner"    script="cmdSetOwner"    match="^shipdb\s+setowner\s+'(?P&lt;shipname&gt;[^']+)'\s+(?P&lt;owner&gt;.+)$" enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBWindow"      script="cmdWindow"      match="^shipdb\s+window(\s+(?P&lt;arg&gt;.*))?$"                              enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBFilter"      script="cmdFilter"      match="^shipdb\s+filter(\s+(?P&lt;text&gt;.*))?$"                             enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBEcho"        script="cmdEcho"        match="^shipdb\s+echo$"                                                        enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <alias name="ShipDBHelp"        script="cmdHelp"        match="^shipdb\s+help$"                                                        enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="99" />
+  <!-- Filter fallback: shipdb <anything> that didn't match a subcommand -->
+  <alias name="ShipDBList"        script="cmdList"        match="^shipdb(\s+(?P&lt;filter&gt;.*))?$"                                     enabled="y" regexp="y" ignore_case="y" group="ShipDB" sequence="100" />
+</aliases>
+
+<!--  Script  -->
+<script>
+<![CDATA[
+
+require "serialize"
+require "movewindow"
+dofile(GetPluginInfo(GetPluginID(), 20) .. "lotj_colors.lua")
+dofile(GetPluginInfo(GetPluginID(), 20) .. "LotJMSDPHelper.lua")
+
+-- Color scheme
+local C_HEADER   = "yellow"     -- section titles / hr
+local C_LABEL    = "cyan"       -- field labels
+local C_VALUE    = "white"      -- primary values (ship name, location)
+local C_OWNER    = "lime"       -- owner name
+local C_TYPE     = "silver"     -- ship type
+local C_DIM      = "gray"       -- timestamps, prev entries, separators
+local C_ALERT    = "brightred"  -- errors / warnings
+local C_STORED   = "lime"       -- stored/updated confirmation
+-- Alternating row colors for compact list (bright / dim pair)
+local C_ROW_A    = {"white",  "cyan",  "lime"}   -- &W name, &C type, &G owner  (bright row)
+local C_ROW_B    = {"silver",   "brightblue",  "green"}   -- &w name, &B type, &g owner  (dim row)
+
+-- ---------------------------------------------------------------------------
+-- Database
+--   shipDB[lowercase_name] = {
+--     name, shiptype, owner,
+--     location, planet,           <- most recent
+--     updated, updated_t,         <- most recent timestamp
+--     history = {                 <- up to HISTORY_MAX loc entries, newest first
+--       { location, planet, updated, updated_t }, ...
+--     },
+--     ownerHistory = {            <- up to HISTORY_MAX owner entries, newest first
+--       { owner, updated, updated_t }, ...
+--     },
+--   }
+-- ---------------------------------------------------------------------------
+
+local HISTORY_MAX = 20
+local STALE_DAYS  = 90   -- ships unseen longer than this are flagged stale
+
+shipDB = {}
+locateLog = {}  -- { [shipkey] = { {owner,location,planet,updated,updated_t}, ... } }
+local currentChar = ""  -- character name once MSDP is available
+
+local function dbKey()
+  if currentChar ~= "" then
+    return "shipDB_" .. currentChar
+  end
+  return "shipDB"  -- fallback if char name not yet known
+end
+
+local function loadDB(allowMigration)
+  local key = dbKey()
+  local raw = GetVariable(key)
+  if (not raw or raw == "") and key ~= "shipDB" and allowMigration then
+    local fallback = GetVariable("shipDB")
+    if fallback and fallback ~= "" then
+      raw = fallback
+      SetVariable(key, fallback)
+      SetVariable("shipDB", "")
+    end
+  end
+  shipDB = {}  -- always start clean; character key load below repopulates if data exists
+  if raw and raw ~= "" then
+    local fn = loadstring(raw)
+    if fn then
+      fn()
+    end
+  end
+  -- Load locate log
+  locateLog = {}
+  local lraw = GetVariable(key .. "_log")
+  if lraw and lraw ~= "" then
+    local lfn = loadstring(lraw)
+    if lfn then lfn() end
+  end
+end
+
+
+local scanActive      = false
+local sortField       = "name"  -- current sort: name | owner | type | seen
+local sortDir         = 1      -- 1 = ascending, -1 = descending
+local searchHistory   = {}     -- ring buffer of last 10 filter strings
+local showHistory     = false  -- whether history dropdown is visible
+local suppressSave    = false  -- true during room scan to batch saves
+local roomScanActive  = false
+local lastShipType    = ""
+local roomName        = ""
+local roomPlanet      = ""
+
+local windowPending = false  -- true after window header line, waiting for room name
+local viewedRoomName   = ""  -- room name captured from window view
+local viewedPlanet     = ""  -- planet captured from window view
+
+local locPending = {}
+local locCapture = false
+
+-- ---------------------------------------------------------------------------
+-- Helpers
+-- ---------------------------------------------------------------------------
+
+local function timestamp()
+  return os.date("%Y-%m-%d %H:%M")
+end
+
+local function timeAgo(t)
+  if not t then return "unknown" end
+  local diff = os.difftime(os.time(), t)
+  if diff < 60 then
+    return "just now"
+  elseif diff < 3600 then
+    local m = math.floor(diff / 60)
+    return m .. "m ago"
+  elseif diff < 86400 then
+    local h = math.floor(diff / 3600)
+    return h .. "h ago"
+  elseif diff < 86400 * 7 then
+    local d = math.floor(diff / 86400)
+    return d .. "d ago"
+  elseif diff < 86400 * 30 then
+    local w = math.floor(diff / (86400 * 7))
+    return w .. "w ago"
+  else
+    local mo = math.floor(diff / (86400 * 30))
+    return mo .. " month" .. (mo == 1 and "" or "s") .. " ago"
+  end
+end
+
+local function saveDB()
+  if currentChar == "" then return end  -- never write to fallback key
+  SetVariable(dbKey(), serialize.save("shipDB"))
+  SetVariable(dbKey() .. "_log", serialize.save("locateLog"))
+  ownerCache = nil  -- invalidate owner pane cache
+  if refreshWindow then refreshWindow() end
+end
+
+local function hasValue(v)
+  return v ~= nil and v ~= "" and v ~= "Unknown"
+end
+
+local function upsert(name, shiptype, owner, location, planet)
+  if currentChar == "" then return end  -- do not record ships before character is known
+  local key      = name:lower()
+  local existing = shipDB[key] or {}
+
+  local newloc = hasValue(location) and location or (existing.location or "Unknown")
+  local newpla = hasValue(planet)   and planet   or (existing.planet   or "Unknown")
+  local now    = timestamp()
+  local now_t  = os.time()
+
+  -- Build location history (only record real locations, not Unknown placeholders)
+  local hist = existing.history or {}
+  local topLoc = hist[1] and hist[1].location or ""
+  local topPla = hist[1] and hist[1].planet   or ""
+  if hasValue(newloc) then
+    if newloc ~= topLoc or newpla ~= topPla then
+      table.insert(hist, 1, { location=newloc, planet=newpla, updated=now, updated_t=now_t })
+      while #hist > HISTORY_MAX do table.remove(hist) end
+    else
+      hist[1].updated   = now
+      hist[1].updated_t = now_t
+    end
+  end
+
+  -- Build owner history
+  local newowner = hasValue(owner) and owner or (existing.owner or "Unknown")
+  local ohist = existing.ownerHistory or {}
+  local topOwner = ohist[1] and ohist[1].owner or ""
+  if newowner ~= topOwner and hasValue(newowner) then
+    table.insert(ohist, 1, { owner=newowner, updated=now, updated_t=now_t })
+    while #ohist > HISTORY_MAX do table.remove(ohist) end
+  end
+
+  shipDB[key] = {
+    name         = name,
+    shiptype     = hasValue(shiptype) and shiptype or (existing.shiptype or "Unknown"),
+    owner        = newowner,
+    location     = newloc,
+    planet       = newpla,
+    updated      = now,
+    updated_t    = now_t,
+    history      = hist,
+    ownerHistory = ohist,
+    pinned       = existing.pinned   or false,
+    notes        = existing.notes    or "",
+    watched      = existing.watched  or false,
+  }
+  if not suppressSave then saveDB() end
+end
+
+local function locStr(loc, pla)
+  local l = (loc ~= "Unknown") and loc or ""
+  local p = (pla ~= "Unknown") and pla or ""
+  if l ~= "" and p ~= "" then return l .. ", " .. p
+  elseif l ~= "" then return l
+  elseif p ~= "" then return p
+  else return "Unknown" end
+end
+
+local function printShip(s, prefix)
+  prefix = prefix or ""
+  ColourNote(C_LABEL, "", prefix .. "Ship  : ", C_VALUE, "", s.name)
+  ColourNote(C_LABEL, "", prefix .. "Type  : ", C_TYPE, "", s.shiptype)
+  ColourNote(C_LABEL, "", prefix .. "Owner : ", C_OWNER, "", s.owner)
+  local ohist = s.ownerHistory or {}
+  if #ohist > 1 then
+    for i = 2, #ohist do
+      ColourNote(C_DIM, "", prefix .. "  prev : ", C_DIM, "", ohist[i].owner .. "  (" .. timeAgo(ohist[i].updated_t) .. ")")
+    end
+  end
+  ColourNote(C_LABEL, "", prefix .. "Loc   : ", C_VALUE, "", locStr(s.location, s.planet))
+  local ago = timeAgo(s.updated_t)
+  ColourNote(C_LABEL, "", prefix .. "Seen  : ", C_DIM, "", s.updated .. "  (" .. ago .. ")")
+  -- Show up to 3 previous history entries inline (index 2 onward, since 1 is current)
+  local hist = s.history or {}
+  for i = 2, math.min(#hist, 4) do
+    local h = hist[i]
+    ColourNote(C_DIM, "", prefix .. "  prev : ", C_DIM, "", locStr(h.location, h.planet) .. "  (" .. timeAgo(h.updated_t) .. ")")
+  end
+  if #hist > 4 then
+    ColourNote(C_DIM, "", prefix .. "  (" .. (#hist - 4) .. " more -- use shipdb history " .. s.name .. ")")
+  end
+end
+
+-- Compact single-line format for the bulk list view
+local function isStale(s)
+  if not s.updated_t then return false end
+  return os.difftime(os.time(), s.updated_t) > STALE_DAYS * 86400
+end
+
+local function printShipCompact(s, row)
+  row = row or C_ROW_A
+  local name    = s.name
+  local stype   = s.shiptype ~= "Unknown" and s.shiptype or ""
+  local owner   = s.owner   ~= "Unknown" and s.owner    or "?"
+  -- Fixed-width columns: name(24) type(38) owner(rest)
+  local namecol = name  .. string.rep(" ", math.max(1, 25 - #name))
+  local typecol = stype .. string.rep(" ", math.max(1, 38 - #stype))
+  if isStale(s) then
+    local ago = timeAgo(s.updated_t)
+    ColourNote("gray", "", namecol, "gray", "", typecol, "gray", "", owner .. "  [stale: " .. ago .. "]")
+  elseif s.pinned then
+    ColourNote("yellow", "", namecol, row[2], "", typecol, row[3], "", owner)
+  elseif s.watched then
+    ColourNote("orange", "", namecol, row[2], "", typecol, row[3], "", owner)
+  else
+    ColourNote(row[1], "", namecol, row[2], "", typecol, row[3], "", owner)
+  end
+end
+
+local function hr()
+  ColourNote(C_DIM, "", string.rep("-", 80))
+end
+
+local function echo(...)
+  if echoEnabled then ColourNote(...) end
+end
+
+-- ---------------------------------------------------------------------------
+-- Locate capture
+-- ---------------------------------------------------------------------------
+
+function locateBegin()
+  locPending = { name="", shiptype="", owner="", location="", planet="" }
+  locCapture = true
+  EnableTriggerGroup("ShipDBLocateCapture", true)
+end
+
+function locateShipInfo(name, line, args)
+  if not locCapture then return end
+  locPending.shiptype = Trim(args["shiptype"] or "")
+  locPending.name     = Trim(args["shipname"] or "")
+end
+
+function locateShipOwner(name, line, args)
+  if not locCapture then return end
+  locPending.owner = Trim(args["owner"] or "")
+end
+
+function locateShipLocation(name, line, args)
+  if not locCapture then return end
+  local inline = Trim(args["inline"] or "")
+  if inline ~= "" then
+    -- Inline location means ship is in space/hyperspace; no further lines
+    -- will arrive, so commit immediately.
+    locPending.location = inline
+    locPending.planet   = "Space"
+    locateEnd()
+  end
+  -- If inline is blank the ship is docked; wait for Dock: and Planet: lines.
+end
+
+function locateShipDock(name, line, args)
+  if not locCapture then return end
+  locPending.location = Trim(args["dock"] or "")
+end
+
+function locateShipPlanet(name, line, args)
+  if not locCapture then return end
+  locPending.planet = Trim(args["planet"] or "")
+  -- Planet: is always the last field; commit immediately rather than
+  -- waiting for a blank line which may be delayed or never arrive.
+  locateEnd()
+end
+
+function locateEnd()
+  if not locCapture then return end
+  if currentChar == "" then locCapture = false; locPending = {}; return end
+  if locPending.name ~= "" then
+    upsert(locPending.name, locPending.shiptype, locPending.owner,
+           locPending.location, locPending.planet)
+    -- Append to locate log (every sighting recorded, no dedup)
+    local key = locPending.name:lower()
+    if not locateLog[key] then locateLog[key] = {} end
+    table.insert(locateLog[key], 1, {
+      owner    = locPending.owner,
+      location = locPending.location,
+      planet   = locPending.planet,
+      updated  = timestamp(),
+      updated_t = os.time(),
+    })
+    -- Cap log per ship at 50 entries
+    while #locateLog[key] > 50 do table.remove(locateLog[key]) end
+    local loc = (locPending.location ~= "") and locPending.location or "?"
+    local pla = (locPending.planet   ~= "") and (", " .. locPending.planet) or ""
+    echo(C_STORED, "", "[ShipDB] Stored: " .. locPending.name
+               .. " (" .. locPending.shiptype .. ")"
+               .. " owned by " .. locPending.owner
+               .. " @ " .. loc .. pla)
+  end
+  locCapture = false
+  locPending = {}
+  EnableTriggerGroup("ShipDBLocateCapture", false)
+end
+
+-- ---------------------------------------------------------------------------
+-- Room pad scan
+-- ---------------------------------------------------------------------------
+
+local shipKeywords = {
+  "class", "corvette", "frigate", "freighter", "fighter", "yacht",
+  "transport", "shuttle", "gunship", "courier", "cruiser", "destroyer",
+  "carrier", "starfighter", "craft", "platform", "raider", "assault",
+  "cargo", "clipper", "interceptor", "bomber", "saber", "speeder",
+}
+
+local function looksLikeShipType(s)
+  local sl = s:lower()
+  for _, kw in ipairs(shipKeywords) do
+    if sl:find(kw, 1, true) then return true end
+  end
+  return false
+end
+
+local scanLineBuffer   = {}   -- accumulates ship names for current type line
+local scanLineType     = ""   -- current ship type being buffered
+
+-- xterm256 colors matching the original room ship line format
+local function renderColourString(s)
+  s = s:gsub("&&", "\xFE")
+  if s:sub(1,1) ~= "&" then s = "&w" .. s end
+  for code, text in s:gmatch("&([xrgObpcwzRGYBPCW#%d][^&]*)") do
+    local colourcode, rest
+    if code:match("^%d") then
+      colourcode, rest = code:match("^(%d%d?%d?)(.*)")
+    elseif code:match("^x") then
+      colourcode, rest = code:match("^(x%d%d?%d?)(.*)")
+    elseif code:match("^#") then
+      colourcode, rest = code:match("^(#%x%x%x%x%x%x)(.*)")
+    else
+      colourcode = code:sub(1,1)
+      rest = code:sub(2)
+    end
+    if rest then
+      rest = rest:gsub("\xFE", "&")
+      local colour = colour_conversion[colourcode]
+      if colour then
+        ColourTell(RGBColourToName(colour), "", rest)
+      else
+        ColourTell("white", "", rest)
+      end
+    end
+  end
+end
+
+local function flushScanLine()
+  if scanLineType == "" or #scanLineBuffer == 0 then return end
+  local parts = { "&C" .. scanLineType .. ": " }
+  local hasWatch = false
+  for i, shipname in ipairs(scanLineBuffer) do
+    local existing = shipDB[shipname:lower()]
+    local isWatched = existing and existing.watched
+    if isWatched then hasWatch = true end
+    -- &Y = bright yellow for watched, otherwise alternate &037/&116
+    local code = isWatched and "&Y" or ((i % 2 == 1) and "&037" or "&116")
+    local ownerStr = (existing and hasValue(existing.owner)) and existing.owner or nil
+    local suffix = ownerStr and ("&z -> " .. ownerStr) or ""
+    -- For watched ships, append owner in orange (&O)
+    if isWatched and ownerStr then suffix = "&P (" .. ownerStr .. ")&Y" end
+    local sep = (i < #scanLineBuffer) and "&z, " or ""
+    parts[#parts+1] = code .. shipname .. suffix .. sep
+  end
+  if hasWatch then
+    renderColourString(table.concat(parts) .. "&w")
+  else
+    renderColourString(table.concat(parts) .. "&w")
+  end
+  Note("")
+  scanLineBuffer = {}
+  scanLineType   = ""
+end
+
+-- Strip trailing status tags like [Launching], [Landing], [Docking] from ship names
+local function stripShipName(s)
+  s = Trim(s)
+  s = s:gsub("%s*%b[]%s*$", "")  -- remove trailing [...] tag
+  return Trim(s)
+end
+
+local function storeNames(names, shiptype, isNew)
+  if isNew then
+    flushScanLine()  -- flush previous type line before starting new one
+    scanLineType = shiptype
+  end
+  for token in names:gmatch("[^,]+") do
+    local shipname = stripShipName(token)
+    if shipname ~= "" then
+      upsert(shipname, shiptype, "Unknown", roomName, roomPlanet)
+      scanLineBuffer[#scanLineBuffer+1] = shipname
+    end
+  end
+end
+
+-- "Through the transparisteel windows you see:" -- next line will be room | planet
+function roomWindowStart()
+  if not scanActive then return end
+  windowPending    = true
+  viewedRoomName   = ""
+  viewedPlanet     = ""
+end
+
+-- "Platform 327 | Cloud City" -- room name and planet from window header
+function roomWindowHeader(name, line, args)
+  if not scanActive then return end
+  if not windowPending then return end
+  viewedRoomName = Trim(args["roomtitle"] or "")
+  viewedPlanet   = GetVariable("PLANET") or "Unknown"
+  windowPending  = false
+end
+
+function roomExitsLine()
+  if not scanActive then return end
+  if viewedRoomName ~= "" then
+    -- We are looking through a window; use the captured room/planet, not MSDP
+    roomName   = viewedRoomName
+    roomPlanet = viewedPlanet
+    viewedRoomName = ""
+    viewedPlanet   = ""
+  else
+    roomName   = GetVariable("ROOMNAME") or "Unknown"
+    roomPlanet = GetVariable("PLANET")   or "Unknown"
+  end
+  lastShipType   = ""
+  roomScanActive = true
+  suppressSave   = true  -- batch all upserts; save once when scan ends
+  EnableTriggerGroup("ShipDBShipLines", true)
+end
+
+function roomShipLine(name, line, args)
+  if not roomScanActive then return end
+  local shiptype = Trim(args["shiptype"] or "")
+  local names    = Trim(args["names"]    or "")
+  if not looksLikeShipType(shiptype) then return end
+  lastShipType = shiptype
+  storeNames(names, shiptype, true)
+end
+
+function roomContinueLine(name, line, args)
+  if not roomScanActive then return end
+  if lastShipType == "" then return end
+  local names = Trim(args["names"] or "")
+  storeNames(names, lastShipType, false)
+end
+
+function roomScanEnd()
+  if not roomScanActive then return end
+  flushScanLine()  -- flush the last ship type line
+  roomScanActive = false
+  lastShipType   = ""
+  suppressSave   = false
+  saveDB()
+  EnableTriggerGroup("ShipDBShipLines", false)
+end
+
+-- ---------------------------------------------------------------------------
+-- Alias command handlers
+-- ---------------------------------------------------------------------------
+
+function cmdList(name, line, args)
+  local filter = Trim(args["filter"] or ""):lower()
+  local count  = 0
+  hr()
+  local title = "  LotJShipDB -- Ship Database  [sort: " .. sortField .. "]"
+  if filter ~= "" then title = title .. "  [" .. filter .. "]" end
+  ColourNote(C_HEADER, "", title)
+  hr()
+  -- Column headers
+  local hname  = "Name"  .. string.rep(" ", 21)
+  local htype  = "Type"  .. string.rep(" ", 34)
+  ColourNote(C_DIM, "", hname .. htype .. "Owner")
+  hr()
+  -- Collect and sort by name for consistent output
+  local rows = {}
+  for _, s in pairs(shipDB) do
+    local histMatch = false
+    if filter ~= "" and s.history then
+      for _, h in ipairs(s.history) do
+        if h.location:lower():find(filter, 1, true)
+        or h.planet:lower():find(filter, 1, true) then
+          histMatch = true
+          break
+        end
+      end
+    end
+    local match = filter == ""
+      or s.name:lower():find(filter, 1, true)
+      or s.owner:lower():find(filter, 1, true)
+      or s.location:lower():find(filter, 1, true)
+      or s.planet:lower():find(filter, 1, true)
+      or histMatch
+    if match then
+      rows[#rows + 1] = s
+      count = count + 1
+    end
+  end
+  table.sort(rows, function(a,b)
+    local sf = sortField
+    local av, bv
+    if sf == "owner" then
+      av, bv = a.owner:lower(), b.owner:lower()
+    elseif sf == "type" then
+      av, bv = a.shiptype:lower(), b.shiptype:lower()
+    elseif sf == "seen" then
+      av, bv = (a.updated_t or 0), (b.updated_t or 0)
+    else
+      av, bv = a.name:lower(), b.name:lower()
+    end
+    if sortDir == 1 then
+      return av < bv
+    else
+      return av > bv
+    end
+  end)
+  for i, s in ipairs(rows) do
+    printShipCompact(s, (i % 2 == 1) and C_ROW_A or C_ROW_B)
+  end
+  hr()
+  ColourNote(C_HEADER, "", "  " .. count .. " ship(s).  Use shipdbfind <name> for full details.")
+  hr()
+end
+
+function cmdFind(name, line, args)
+  local filter = Trim(args["name"] or ""):lower()
+  if filter == "" then
+    ColourNote(C_ALERT, "", "[ShipDB] Usage: shipdb find <partial name>")
+    return
+  end
+  local count = 0
+  hr()
+  ColourNote(C_HEADER, "", "  Ships matching '" .. filter .. "':")
+  hr()
+  for _, s in pairs(shipDB) do
+    if s.name:lower():find(filter, 1, true) then
+      if count > 0 then ColourNote(C_DIM, "", "") end
+      printShip(s, "  ")
+      count = count + 1
+    end
+  end
+  hr()
+  ColourNote(C_HEADER, "", "  " .. count .. " result(s).")
+  hr()
+end
+
+function cmdOwner(name, line, args)
+  local filter = Trim(args["owner"] or ""):lower()
+  if filter == "" then
+    ColourNote(C_ALERT, "", "[ShipDB] Usage: shipdb owner <owner name>")
+    return
+  end
+  local count = 0
+  hr()
+  ColourNote(C_HEADER, "", "  Ships owned by '" .. filter .. "':")
+  hr()
+  for _, s in pairs(shipDB) do
+    if s.owner:lower():find(filter, 1, true) then
+      if count > 0 then ColourNote(C_DIM, "", "") end
+      printShip(s, "  ")
+      count = count + 1
+    end
+  end
+  hr()
+  ColourNote(C_HEADER, "", "  " .. count .. " result(s).")
+  hr()
+end
+
+function cmdHistory(name, line, args)
+  local filter = Trim(args["name"] or ""):lower()
+  if filter == "" then
+    ColourNote(C_ALERT, "", "[ShipDB] Usage: shipdb history <partial name>")
+    return
+  end
+  local found = false
+  for _, s in pairs(shipDB) do
+    if s.name:lower():find(filter, 1, true) then
+      found = true
+      hr()
+      ColourNote(C_HEADER, "", "  History: " .. s.name)
+      hr()
+      -- Location history
+      ColourNote(C_LABEL, "", "  Locations:")
+      local hist = s.history or {}
+      if #hist == 0 then
+        ColourNote(C_DIM, "", "    No location history recorded.")
+      else
+        for i, h in ipairs(hist) do
+          local label = (i == 1) and "    [current] " or ("    [" .. i .. "]      ")
+          ColourNote(C_DIM, "", label, C_VALUE, "", locStr(h.location, h.planet), C_DIM, "", "  (" .. timeAgo(h.updated_t) .. ")  " .. h.updated)
+        end
+      end
+      -- Owner history
+      local ohist = s.ownerHistory or {}
+      if #ohist > 0 then
+        ColourNote(C_LABEL, "", "  Owners:")
+        for i, o in ipairs(ohist) do
+          local label = (i == 1) and "    [current] " or ("    [" .. i .. "]      ")
+          ColourNote(C_DIM, "", label, C_OWNER, "", o.owner, C_DIM, "", "  (" .. timeAgo(o.updated_t) .. ")  " .. o.updated)
+        end
+      end
+      hr()
+    end
+  end
+  if not found then
+    ColourNote(C_ALERT, "", "[ShipDB] No ships matched '" .. filter .. "'.")
+  end
+end
+
+function cmdAdd(name, line, args)
+  local raw = Trim(args["args"] or "")
+  if raw == "" then
+    ColourNote(C_ALERT, "", "[ShipDB] Usage: shipdb add <name> | <owner> | <location>")
+    return
+  end
+  local parts = {}
+  for p in raw:gmatch("[^|]+") do
+    parts[#parts + 1] = Trim(p)
+  end
+  local shipname = parts[1] or ""
+  local owner    = parts[2] or "Unknown"
+  local location = parts[3] or "Unknown"
+  if shipname == "" then
+    ColourNote(C_ALERT, "", "[ShipDB] Ship name cannot be empty.")
+    return
+  end
+  if currentChar == "" then
+    ColourNote(C_ALERT, "", "[ShipDB] Character not yet identified, try again in a moment.")
+    return
+  end
+  upsert(shipname, "", owner, location, "")
+  ColourNote(C_STORED, "", "[ShipDB] Added/updated: " .. shipname)
+end
+
+function cmdSetOwner(name, line, args)
+  local shipfilter = Trim(args["shipname"] or ""):lower()
+  local newowner   = Trim(args["owner"]    or "")
+  if shipfilter == "" or not hasValue(newowner) then
+    ColourNote(C_ALERT, "", "[ShipDB] Usage: shipdb setowner '<ship name>' <owner>")
+    return
+  end
+  local count = 0
+  for _, s in pairs(shipDB) do
+    if s.name:lower():find(shipfilter, 1, true) then
+      upsert(s.name, s.shiptype, newowner, s.location, s.planet)
+      ColourNote(C_STORED, "", "[ShipDB] Owner of '" .. s.name .. "' set to: " .. newowner)
+      count = count + 1
+    end
+  end
+  if count == 0 then
+    ColourNote(C_ALERT, "", "[ShipDB] No ships matched '" .. shipfilter .. "'.")
+  end
+end
+
+function cmdDel(name, line, args)
+  local filter = Trim(args["name"] or ""):lower()
+  if filter == "" then
+    ColourNote(C_ALERT, "", "[ShipDB] Usage: shipdb del <partial name>")
+    return
+  end
+  local removed = 0
+  for key, s in pairs(shipDB) do
+    if s.name:lower():find(filter, 1, true) then
+      ColourNote(C_HEADER, "", "[ShipDB] Removed: " .. s.name)
+      shipDB[key] = nil
+      removed = removed + 1
+    end
+  end
+  if removed == 0 then
+    ColourNote(C_ALERT, "", "[ShipDB] No ships matched '" .. filter .. "'.")
+  else
+    saveDB()
+    ColourNote(C_STORED, "", "[ShipDB] " .. removed .. " ship(s) removed.")
+  end
+end
+
+function cmdClear()
+  local count = 0
+  for _ in pairs(shipDB) do count = count + 1 end
+  local answer = utils.inputbox(
+    "Delete ALL " .. count .. " ships from the database? Type YES to confirm.",
+    "Confirm Clear", "")
+  if answer ~= "YES" then
+    ColourNote(C_DIM, "", "[ShipDB] Clear cancelled.")
+    return
+  end
+  shipDB = {}
+  locateLog = {}
+  saveDB()
+  ColourNote(C_HEADER, "", "[ShipDB] Database cleared.")
+  if WIN_VISIBLE then buildList(); drawWindow() end
+end
+
+function cmdScan()
+  scanActive = not scanActive
+  EnableTriggerGroup("ShipDBScan", scanActive)
+  if not scanActive then
+    roomScanActive = false
+    lastShipType   = ""
+    suppressSave   = false
+    EnableTriggerGroup("ShipDBShipLines", false)
+    ColourNote(C_ALERT, "", "[ShipDB] Room scan DISABLED.")
+  else
+    ColourNote(C_STORED, "", "[ShipDB] Room scan ENABLED.  Ships on landing pads will be recorded.")
+  end
+end
+
+function cmdSort(name, line, args)
+  local field = Trim(args["field"] or ""):lower()
+  local valid = { name=true, owner=true, type=true, seen=true }
+  if field == "" then
+    ColourNote(C_HEADER, "", "[ShipDB] Current sort: " .. sortField .. "  (options: name, owner, type, seen)")
+    return
+  end
+  if not valid[field] then
+    ColourNote(C_ALERT, "", "[ShipDB] Unknown sort field '" .. field .. "'.  Options: name, owner, type, seen")
+    return
+  end
+  sortField = field
+  ColourNote(C_STORED, "", "[ShipDB] Sort set to: " .. sortField)
+end
+
+function cmdType(name, line, args)
+  local filter = Trim(args["type"] or ""):lower()
+  if filter == "" then
+    ColourNote(C_ALERT, "", "[ShipDB] Usage: shipdb type <partial type>")
+    return
+  end
+  local rows = {}
+  for _, s in pairs(shipDB) do
+    if s.shiptype:lower():find(filter, 1, true) then
+      rows[#rows + 1] = s
+    end
+  end
+  if #rows == 0 then
+    ColourNote(C_ALERT, "", "[ShipDB] No ships matched type '" .. filter .. "'.")
+    return
+  end
+  table.sort(rows, function(a, b) return a.name:lower() < b.name:lower() end)
+  hr()
+  ColourNote(C_HEADER, "", "  Ships of type matching '" .. filter .. "':")
+  hr()
+  local hname = "Name"  .. string.rep(" ", 21)
+  local htype = "Type"  .. string.rep(" ", 34)
+  ColourNote(C_DIM, "", hname .. htype .. "Owner")
+  hr()
+  for i, s in ipairs(rows) do
+    printShipCompact(s, (i % 2 == 1) and C_ROW_A or C_ROW_B)
+  end
+  hr()
+  ColourNote(C_HEADER, "", "  " .. #rows .. " ship(s).")
+  hr()
+end
+
+function cmdPruneStale()
+  local stale = {}
+  for k, s in pairs(shipDB) do
+    if isStale(s) then stale[#stale+1] = { key=k, name=s.name } end
+  end
+  if #stale == 0 then
+    ColourNote(C_STORED, "", "[ShipDB] No stale ships to prune.")
+    return
+  end
+  local answer = utils.inputbox(
+    "Delete " .. #stale .. " ships not seen in " .. STALE_DAYS .. "+ days? Type YES to confirm.",
+    "Confirm Prune", "")
+  if answer ~= "YES" then
+    ColourNote(C_DIM, "", "[ShipDB] Prune cancelled.")
+    return
+  end
+  for _, s in ipairs(stale) do
+    shipDB[s.key] = nil
+    locateLog[s.key] = nil
+  end
+  saveDB()
+  ColourNote(C_HEADER, "", "[ShipDB] Pruned " .. #stale .. " stale ship(s).")
+  if WIN_VISIBLE then buildList(); drawWindow() end
+end
+
+function cmdStale(name, line, args)
+  local rows = {}
+  for _, s in pairs(shipDB) do
+    if isStale(s) then
+      rows[#rows + 1] = s
+    end
+  end
+  if #rows == 0 then
+    ColourNote(C_STORED, "", "[ShipDB] No stale ships (all seen within " .. STALE_DAYS .. " days).")
+    return
+  end
+  -- Sort oldest first
+  table.sort(rows, function(a, b) return (a.updated_t or 0) < (b.updated_t or 0) end)
+  hr()
+  ColourNote(C_HEADER, "", "  Stale ships (not seen in " .. STALE_DAYS .. "+ days):")
+  hr()
+  local hname = "Name"  .. string.rep(" ", 21)
+  local htype = "Type"  .. string.rep(" ", 34)
+  ColourNote(C_DIM, "", hname .. htype .. "Last seen")
+  hr()
+  for _, s in ipairs(rows) do
+    local namecol = s.name .. string.rep(" ", math.max(1, 25 - #s.name))
+    local typecol = s.shiptype .. string.rep(" ", math.max(1, 38 - #s.shiptype))
+    ColourNote("gray", "", namecol, "gray", "", typecol, "gray", "", timeAgo(s.updated_t) .. "  " .. (s.updated or ""))
+  end
+  hr()
+  ColourNote(C_HEADER, "", "  " .. #rows .. " stale ship(s).  Use shipdbdel to remove.")
+  hr()
+end
+
+function cmdMerge(name, line, args)
+  local src = Trim(args["src"] or "")
+  local dst = Trim(args["dst"] or "")
+  if src == "" or dst == "" then
+    ColourNote(C_ALERT, "", "[ShipDB] Usage: shipdb merge '<source ship>' '<destination ship>'")
+    return
+  end
+  local srcKey = src:lower()
+  local dstKey = dst:lower()
+  local srcShip = shipDB[srcKey]
+  local dstShip = shipDB[dstKey]
+  if not srcShip then
+    ColourNote(C_ALERT, "", "[ShipDB] Source ship not found: " .. src)
+    return
+  end
+  if not dstShip then
+    ColourNote(C_ALERT, "", "[ShipDB] Destination ship not found: " .. dst)
+    return
+  end
+  -- Merge location history: combine, deduplicate consecutive, sort newest first, cap
+  local combined = {}
+  for _, h in ipairs(dstShip.history or {}) do combined[#combined+1] = h end
+  for _, h in ipairs(srcShip.history or {}) do combined[#combined+1] = h end
+  table.sort(combined, function(a, b) return (a.updated_t or 0) > (b.updated_t or 0) end)
+  local mergedHist = {}
+  for _, h in ipairs(combined) do
+    local top = mergedHist[#mergedHist]
+    if not top or top.location ~= h.location or top.planet ~= h.planet then
+      mergedHist[#mergedHist+1] = h
+      if #mergedHist >= HISTORY_MAX then break end
+    end
+  end
+  -- Merge owner history the same way
+  local ocombined = {}
+  for _, o in ipairs(dstShip.ownerHistory or {}) do ocombined[#ocombined+1] = o end
+  for _, o in ipairs(srcShip.ownerHistory or {}) do ocombined[#ocombined+1] = o end
+  table.sort(ocombined, function(a, b) return (a.updated_t or 0) > (b.updated_t or 0) end)
+  local mergedOwners = {}
+  for _, o in ipairs(ocombined) do
+    local top = mergedOwners[#mergedOwners]
+    if not top or top.owner ~= o.owner then
+      mergedOwners[#mergedOwners+1] = o
+      if #mergedOwners >= HISTORY_MAX then break end
+    end
+  end
+  -- Write merged data back to destination
+  dstShip.history      = mergedHist
+  dstShip.ownerHistory = mergedOwners
+  -- Prefer the most recently-seen values for live fields
+  if (srcShip.updated_t or 0) > (dstShip.updated_t or 0) then
+    dstShip.owner     = srcShip.owner
+    dstShip.location  = srcShip.location
+    dstShip.planet    = srcShip.planet
+    dstShip.updated   = srcShip.updated
+    dstShip.updated_t = srcShip.updated_t
+  end
+  -- Remove the source entry
+  shipDB[srcKey] = nil
+  saveDB()
+  ColourNote(C_STORED, "", "[ShipDB] Merged '" .. src .. "' into '" .. dst .. "'.  Source entry removed.")
+  ColourNote(C_DIM,    "", "[ShipDB] Combined history: " .. #mergedHist .. " location(s), " .. #mergedOwners .. " owner(s).")
+end
+
+function cmdFilter(name, line, args)
+  WIN_FILTER   = Trim(args["text"] or "")
+  WIN_SCROLL   = 0
+  WIN_SELECTED = nil
+  WIN_SEL_TYPE = nil
+  ownerCache   = nil
+  buildList()
+  if WIN_VISIBLE then drawWindow() end
+  if WIN_FILTER ~= "" then
+    ColourNote(C_STORED, "", "[ShipDB] Filter: " .. WIN_FILTER .. " (" .. WIN_FILTERED .. " results)")
+  else
+    ColourNote(C_STORED, "", "[ShipDB] Filter cleared.")
+  end
+end
+
+
+function cmdEcho()
+  echoEnabled = not echoEnabled
+  if echoEnabled then
+    ColourNote(C_STORED, "", "[ShipDB] Status echoes ON.")
+  else
+    ColourNote(C_ALERT, "", "[ShipDB] Status echoes OFF.")
+  end
+end
+
+
+function cmdHelp()
+  local W = 28  -- command column width
+  local function cmd(command, desc)
+    local pad = string.rep(" ", math.max(1, W - #command))
+    ColourNote(C_LABEL, "", "  " .. command .. pad, C_VALUE, "", desc)
+  end
+  hr()
+  ColourNote(C_HEADER, "", "  LotJShipDB v" .. GetPluginInfo(GetPluginID(), 19) .. " -- Help")
+  hr()
+  cmd("shipdb",                      "List all ships")
+  cmd("shipdb <filter>",             "Filter list by any field")
+  cmd("shipdb find <name>",          "Full detail search by ship name")
+  cmd("shipdb owner <owner>",        "List all ships by owner")
+  cmd("shipdb setowner '<s>' <o>",   "Set owner of a ship")
+  cmd("shipdb history <name>",       "Full location and locate history")
+  cmd("shipdb type <type>",          "List ships matching a type")
+  cmd("shipdb stale",                "List ships not seen in 90+ days")
+  cmd("shipdb prunestale",            "Delete all stale ships (with confirmation)")
+  cmd("shipdb sort <field>",         "Sort by: name, owner, type, seen")
+  cmd("shipdb merge '<s>' '<d>'",    "Merge one ship's history into another")
+  cmd("shipdb add <n>|<o>|<l>",     "Manually add or update an entry")
+  cmd("shipdb del <name>",           "Delete ship(s) by partial name")
+  cmd("shipdb clear",                "Wipe the entire database")
+  cmd("shipdb scan",                 "Toggle landing pad auto-capture")
+  cmd("shipdb filter <text>",        "Filter window list (blank to clear)")
+  cmd("shipdb window",               "Toggle the ship database window")
+  cmd("shipdb window reset",         "Move window to screen centre")
+  cmd("shipdb echo",                 "Toggle automatic status messages")
+  cmd("shipdb help",                 "Show this help")
+  hr()
+  ColourNote(C_DIM, "", "  Locate results are always captured automatically.")
+  ColourNote(C_DIM, "", "  Room scan reads ship lists from landing pad descriptions.")
+  ColourNote(C_DIM, "", "  Each ship stores up to " .. HISTORY_MAX .. " location and owner history entries.")
+  ColourNote(C_DIM, "", "  shipdbadd uses | as separator:")
+  ColourNote(C_VALUE, "", "    shipdbadd Stardrift | Joran | Orbital Station")
+  hr()
+end
+
+
+-- ---------------------------------------------------------------------------
+-- Two-pane Miniwindow
+-- Left pane : tabbed/grouped ship list with scroll
+-- Right pane: detail view of selected ship
+-- ---------------------------------------------------------------------------
+
+local WIN_ID    = GetPluginID() .. "_shipdb"
+local WIN_W     = 800
+local WIN_H     = 520
+local WIN_BG    = ColourNameToRGB("black")
+local WIN_FONT  = "f"
+local WIN_FH    = 0   -- set after font load
+local WIN_PAD   = 4
+
+-- Pane geometry (set after font load)
+local TITLE_H   = 0   -- title bar height
+local TAB_H     = 0   -- tab row height
+local FILTER_H  = 0   -- filter bar height
+local LIST_X    = 0   -- left pane x start
+local LIST_W    = 260 -- left pane width
+local DIV_X     = 0   -- divider x
+local DIV_W     = 2
+local DET_X     = 0   -- detail pane x start
+local DET_W     = 0   -- detail pane width
+local LIST_Y    = 0   -- y where list rows start
+local LIST_ROWS = 0   -- how many rows fit
+
+-- State
+local WIN_VISIBLE   = false
+local WIN_SELECTED  = nil   -- selected key (ship name lower, or owner name lower)
+local WIN_SEL_TYPE  = nil   -- "ship" or "owner"
+local WIN_FILTER    = ""    -- active list filter string
+local WIN_FILTERED  = 0     -- count of filtered results
+local WIN_MERGE_SRC = nil   -- ship key pending merge (set by context menu)
+local detHitMap     = {}    -- list of {y1, y2, x1, x2, link} for manual hit testing
+-- Owner pane cache (rebuilt only when selection changes, not on every scroll)
+local ownerCache    = nil   -- { ownerKey, rows, nameColW, typeColW, locX, visRows, maxDScr }
+local WIN_SCROLL    = 0     -- left list scroll offset
+local WIN_DSCROLL   = 0     -- detail pane scroll offset
+local WIN_LIST      = {}    -- flat list of drawable items {type,ship,label,indent,group}
+local WIN_TAB       = "name" -- active tab: name | type | owner | stale
+
+local TABS = { "name", "type", "owner", "planet", "stale" }
+local collapsed = {}  -- collapsed["groupkey"] = true
+
+-- RGB helpers
+local function rgb(name) return ColourNameToRGB(name) end
+local C_BG       = rgb("black")
+local C_TITLEBAR = 0x001a33
+local C_TABACT   = 0x003366
+local C_TABINACT = 0x001122
+local C_DIVIDER  = rgb("navy")
+local C_HDR      = rgb("cyan")
+local C_WHITE    = rgb("white")
+local C_SILVER   = rgb("silver")
+local C_LIME     = rgb("lime")
+local C_GRAY     = rgb("gray")
+local C_DIM2     = 0x404040
+local C_SEL      = 0x1a3a1a   -- selected row bg
+local C_ALTROW   = 0x0a0a14
+local C_STALE    = rgb("gray")
+local C_PINNED   = rgb("yellow")  -- pinned ship highlight
+local C_WATCHED  = rgb("orange")   -- watched ship highlight
+local C_SEP      = 0x222244
+local C_LABEL2   = rgb("cyan")
+local C_PREV     = 0x606060
+
+local function trunc(text, maxw)
+  if not text or text == "" then return "" end
+  if WindowTextWidth(WIN_ID, WIN_FONT, text) <= maxw then return text end
+  while #text > 0 and WindowTextWidth(WIN_ID, WIN_FONT, text .. "..") > maxw do
+    text = text:sub(1, -2)
+  end
+  return text .. ".."
+end
+
+local function setGeometry()
+  TITLE_H   = WIN_FH + WIN_PAD * 2
+  TAB_H     = WIN_FH + WIN_PAD * 2
+  FILTER_H  = WIN_FH + WIN_PAD * 2
+  LIST_Y    = TITLE_H + TAB_H + FILTER_H + 1
+  LIST_ROWS = math.floor((WIN_H - LIST_Y - 2) / WIN_FH)
+  DIV_X     = LIST_W
+  DET_X     = DIV_X + DIV_W
+  DET_W     = WIN_W - DET_X
+end
+
+-- ---------------------------------------------------------------------------
+-- Build flat list items from shipDB for current tab
+-- items: { kind="group", label, key }  or  { kind="ship", ship, label, indent }
+-- ---------------------------------------------------------------------------
+local function buildList()
+  local items = {}
+  local all = {}
+  for _, s in pairs(shipDB) do all[#all+1] = s end
+
+  local filt = WIN_FILTER:lower()
+  local function matchesFilter(s)
+    if filt == "" then return true end
+    return s.name:lower():find(filt, 1, true)
+        or s.owner:lower():find(filt, 1, true)
+        or s.shiptype:lower():find(filt, 1, true)
+        or s.location:lower():find(filt, 1, true)
+        or s.planet:lower():find(filt, 1, true)
+  end
+
+  -- Sort comparator respecting sortDir
+  local function cmpShips(a, b)
+    local sf = sortField
+    local av, bv
+    if sf == "owner" then
+      av, bv = a.owner:lower(), b.owner:lower()
+    elseif sf == "type" then
+      av, bv = a.shiptype:lower(), b.shiptype:lower()
+    elseif sf == "seen" then
+      av, bv = (a.updated_t or 0), (b.updated_t or 0)
+    else
+      av, bv = a.name:lower(), b.name:lower()
+    end
+    if sortDir == 1 then
+      return av < bv
+    else
+      return av > bv
+    end
+  end
+
+  -- Add ships with pinned ones always first
+  local function addSorted(list, indent)
+    local pinned, normal = {}, {}
+    for _, s in ipairs(list) do
+      if s.pinned then pinned[#pinned+1] = s else normal[#normal+1] = s end
+    end
+    table.sort(pinned, function(a,b) return a.name:lower() < b.name:lower() end)
+    table.sort(normal, cmpShips)
+    for _, s in ipairs(pinned) do
+      items[#items+1] = { kind="ship", ship=s, label=s.name, indent=indent, pinned=true }
+    end
+    for _, s in ipairs(normal) do
+      items[#items+1] = { kind="ship", ship=s, label=s.name, indent=indent }
+    end
+  end
+
+  if WIN_TAB == "stale" then
+    local stales = {}
+    for _, s in ipairs(all) do
+      if isStale(s) and matchesFilter(s) then stales[#stales+1] = s end
+    end
+    table.sort(stales, function(a,b) return (a.updated_t or 0) < (b.updated_t or 0) end)
+    for _, s in ipairs(stales) do
+      items[#items+1] = { kind="ship", ship=s, label=s.name, indent=WIN_PAD }
+    end
+
+  elseif WIN_TAB == "name" then
+    local filtered = {}
+    for _, s in ipairs(all) do if matchesFilter(s) then filtered[#filtered+1] = s end end
+    addSorted(filtered, WIN_PAD)
+
+  elseif WIN_TAB == "owner" then
+    local owners = {}
+    local seen = {}
+    local counts = {}
+    for _, s in ipairs(all) do
+      local o = s.owner or "Unknown"
+      if not seen[o] then seen[o] = true; owners[#owners+1] = o end
+      if matchesFilter(s) then counts[o] = (counts[o] or 0) + 1 end
+    end
+    table.sort(owners, function(a,b) return a:lower() < b:lower() end)
+    for _, o in ipairs(owners) do
+      if counts[o] and counts[o] > 0 then
+        items[#items+1] = { kind="owner", label=o, count=counts[o], indent=WIN_PAD }
+      end
+    end
+
+  elseif WIN_TAB == "planet" then
+    -- Grouped by planet, sub-grouped by location
+    local planets = {}
+    local seen = {}
+    for _, s in ipairs(all) do
+      local p = s.planet or "Unknown"
+      if not seen[p] then seen[p] = true; planets[#planets+1] = p end
+    end
+    table.sort(planets, function(a,b) return a:lower() < b:lower() end)
+    for _, p in ipairs(planets) do
+      local pgkey = "grp_planet_" .. p:lower()
+      items[#items+1] = { kind="group", label=p, key=pgkey }
+      if not collapsed[pgkey] then
+        -- Gather locations within this planet
+        local locs = {}
+        local lseen = {}
+        for _, s in ipairs(all) do
+          if (s.planet or "Unknown") == p then
+            local l = s.location or "Unknown"
+            if not lseen[l] then lseen[l] = true; locs[#locs+1] = l end
+          end
+        end
+        table.sort(locs, function(a,b) return a:lower() < b:lower() end)
+        for _, l in ipairs(locs) do
+          local lgkey = "grp_loc_" .. p:lower() .. "_" .. l:lower()
+          items[#items+1] = { kind="group", label=l, key=lgkey, indent=WIN_PAD*2 }
+          if not collapsed[lgkey] then
+            local members = {}
+            for _, s in ipairs(all) do
+              if (s.planet or "Unknown") == p and (s.location or "Unknown") == l then
+                members[#members+1] = s
+              end
+            end
+            table.sort(members, function(a,b) return a.name:lower() < b.name:lower() end)
+            for _, s in ipairs(members) do
+              items[#items+1] = { kind="ship", ship=s, label=s.name, indent=WIN_PAD*5 }
+            end
+          end
+        end
+      end
+    end
+
+  else
+    -- Grouped by type
+    local groups = {}
+    local seen = {}
+    for _, s in ipairs(all) do
+      if matchesFilter(s) then
+        local g = s.shiptype or "Unknown"
+        if not seen[g] then seen[g] = true; groups[#groups+1] = g end
+      end
+    end
+    table.sort(groups, function(a,b) return a:lower() < b:lower() end)
+    for _, g in ipairs(groups) do
+      local gkey = "grp_" .. g:lower()
+      items[#items+1] = { kind="group", label=g, key=gkey }
+      if not collapsed[gkey] then
+        local members = {}
+        for _, s in ipairs(all) do
+          if (s.shiptype or "Unknown") == g and matchesFilter(s) then members[#members+1] = s end
+        end
+        table.sort(members, function(a,b) return a.name:lower() < b.name:lower() end)
+        for _, s in ipairs(members) do
+          items[#items+1] = { kind="ship", ship=s, label=s.name, indent=WIN_PAD*3 }
+        end
+      end
+    end
+  end
+
+  -- Count actual ship items for filtered display
+  WIN_FILTERED = 0
+  for _, item in ipairs(items) do
+    if item.kind == "ship" or item.kind == "owner" then WIN_FILTERED = WIN_FILTERED + 1 end
+  end
+  WIN_LIST = items
+end
+
+local function clampListScroll()
+  local max = math.max(0, #WIN_LIST - LIST_ROWS)
+  WIN_SCROLL = math.min(math.max(WIN_SCROLL, 0), max)
+end
+
+local function clampDetScroll(totalLines)
+  local visLines = math.floor((WIN_H - LIST_Y) / WIN_FH)
+  WIN_DSCROLL = math.min(math.max(WIN_DSCROLL, 0), math.max(0, totalLines - visLines))
+end
+
+-- ---------------------------------------------------------------------------
+-- Draw title bar
+-- ---------------------------------------------------------------------------
+local function drawTitleBar()
+  WindowRectOp(WIN_ID, miniwin.rect_fill, 0, 0, WIN_W, TITLE_H, C_TITLEBAR)
+  local total = 0
+  for k in pairs(shipDB) do total = total + 1 end
+  local countStr = (WIN_FILTER ~= "") and (WIN_FILTERED .. "/" .. total) or tostring(total)
+  local dirStr   = sortDir == 1 and " ^" or " v"
+  local scanStr  = scanActive and "  [SCAN]" or ""
+  local title = "ShipDB  v" .. GetPluginInfo(GetPluginID(), 19)
+    .. "  [" .. countStr .. " ships]"
+    .. "  sort:" .. sortField .. dirStr
+    .. scanStr
+    .. (WIN_SELECTED and ("  |  " .. ((WIN_SEL_TYPE == "owner" and ownerCache and ownerCache.displayName) or WIN_SELECTED)) or "")
+    .. (WIN_SEL_TYPE == "owner" and " (owner)" or "")
+  local scanCol = scanActive and C_LIME or C_WHITE
+  -- Draw title in two parts so scan indicator can be coloured differently
+  local baseTitle = "ShipDB  v" .. GetPluginInfo(GetPluginID(), 19)
+    .. "  [" .. countStr .. " ships]"
+    .. "  sort:" .. sortField .. dirStr
+  WindowText(WIN_ID, WIN_FONT, baseTitle, WIN_PAD, WIN_PAD, 0, 0, C_WHITE)
+  if scanActive then
+    local btw = WindowTextWidth(WIN_ID, WIN_FONT, baseTitle)
+    WindowText(WIN_ID, WIN_FONT, "  [SCAN]", WIN_PAD + btw, WIN_PAD, 0, 0, C_LIME)
+  end
+
+  -- Close button
+  local cx = WIN_W - WIN_PAD - WIN_FH
+  WindowRectOp(WIN_ID, miniwin.rect_fill, cx, WIN_PAD, cx + WIN_FH, WIN_PAD + WIN_FH, 0x330000)
+  WindowText(WIN_ID, WIN_FONT, "X", cx + 2, WIN_PAD, 0, 0, rgb("red"))
+  WindowDeleteHotspot(WIN_ID, "btn_close")
+  WindowAddHotspot(WIN_ID, "btn_close", cx, WIN_PAD, cx + WIN_FH, WIN_PAD + WIN_FH,
+    "", "", "", "", "winClose", "", miniwin.cursor_hand, 0)
+end
+
+-- ---------------------------------------------------------------------------
+-- Draw tabs
+-- ---------------------------------------------------------------------------
+local function drawTabs()
+  local ty = TITLE_H
+  local tabW = math.floor(LIST_W / #TABS)
+  WindowDeleteHotspot(WIN_ID, "tabs_bg")
+  for i, tab in ipairs(TABS) do
+    local tx = (i-1) * tabW
+    local bg = (tab == WIN_TAB) and C_TABACT or C_TABINACT
+    WindowRectOp(WIN_ID, miniwin.rect_fill, tx, ty, tx + tabW, ty + TAB_H, bg)
+    local label = tab:sub(1,1):upper() .. tab:sub(2)
+    local lw = WindowTextWidth(WIN_ID, WIN_FONT, label)
+    WindowText(WIN_ID, WIN_FONT, label, tx + (tabW - lw) / 2, ty + WIN_PAD, 0, 0,
+               (tab == WIN_TAB) and C_WHITE or C_SILVER)
+    local hs = "tab_" .. tab
+    WindowDeleteHotspot(WIN_ID, hs)
+    WindowAddHotspot(WIN_ID, hs, tx, ty, tx + tabW, ty + TAB_H,
+      "", "", "", "", "winTabClick", "", miniwin.cursor_hand, 0)
+  end
+  -- separator line under tabs
+  WindowLine(WIN_ID, 0, ty + TAB_H, LIST_W, ty + TAB_H, C_DIVIDER, miniwin.pen_solid, 1)
+end
+
+-- ---------------------------------------------------------------------------
+-- Draw left list pane
+-- ---------------------------------------------------------------------------
+-- Draw filter bar (between tabs and list)
+-- ---------------------------------------------------------------------------
+local HIST_BTN_W = 20  -- width of history toggle button
+
+local function drawFilterBar()
+  local ty = TITLE_H + TAB_H + 1
+  local fy = ty
+  WindowRectOp(WIN_ID, miniwin.rect_fill, 0, fy, LIST_W, fy + FILTER_H, 0x0d0d1a)
+  local hasFilter = WIN_FILTER ~= ""
+  local labelCol  = hasFilter and C_LIME or C_DIM2
+  local label     = hasFilter and ("/ " .. WIN_FILTER) or "/ filter..."
+  WindowText(WIN_ID, WIN_FONT, label, WIN_PAD, fy + WIN_PAD, LIST_W - HIST_BTN_W - WIN_PAD, 0, labelCol)
+  -- History toggle button
+  local hbx = LIST_W - HIST_BTN_W
+  WindowRectOp(WIN_ID, miniwin.rect_fill, hbx, fy, LIST_W - 1, fy + FILTER_H, showHistory and C_TABACT or 0x111122)
+  local hw = WindowTextWidth(WIN_ID, WIN_FONT, "v")
+  WindowText(WIN_ID, WIN_FONT, "v", hbx + (HIST_BTN_W - hw) / 2, fy + WIN_PAD, 0, 0, C_SILVER)
+  WindowLine(WIN_ID, 0, fy + FILTER_H, LIST_W, fy + FILTER_H, C_DIVIDER, miniwin.pen_solid, 1)
+  WindowDeleteHotspot(WIN_ID, "filter_box")
+  WindowAddHotspot(WIN_ID, "filter_box", 0, fy, hbx, fy + FILTER_H,
+    "", "", "", "", "winFilterClick", "", miniwin.cursor_hand, 0)
+  WindowDeleteHotspot(WIN_ID, "filter_hist_btn")
+  WindowAddHotspot(WIN_ID, "filter_hist_btn", hbx, fy, LIST_W - 1, fy + FILTER_H,
+    "", "", "", "", "winHistToggle", "", miniwin.cursor_hand, 0)
+
+end
+
+-- Drawn after drawList so hotspots sit on top of list hotspots
+local function drawHistoryDropdown()
+  if not showHistory or #searchHistory == 0 then return end
+  local dy = TITLE_H + TAB_H + FILTER_H + 1
+  -- Clear old hist hotspots
+  for i = 1, 10 do WindowDeleteHotspot(WIN_ID, "hist_" .. i) end
+  for i, h in ipairs(searchHistory) do
+    local bg = (i % 2 == 0) and C_ALTROW or 0x111122
+    WindowRectOp(WIN_ID, miniwin.rect_fill, 0, dy, LIST_W - 1, dy + WIN_FH, bg)
+    WindowText(WIN_ID, WIN_FONT, h, WIN_PAD, dy, LIST_W - WIN_PAD - 1, 0, C_SILVER)
+    local hhs = "hist_" .. i
+    WindowDeleteHotspot(WIN_ID, hhs)
+    WindowAddHotspot(WIN_ID, hhs, 0, dy, LIST_W - 1, dy + WIN_FH,
+      "", "", "", "", "winHistClick", "", miniwin.cursor_hand, 0)
+    dy = dy + WIN_FH
+  end
+end
+
+-- ---------------------------------------------------------------------------
+local function drawList()
+  -- Background
+  WindowRectOp(WIN_ID, miniwin.rect_fill, LIST_X, LIST_Y, LIST_W, WIN_H, C_BG)
+
+  -- Clear all previously registered row hotspots to avoid stale overlaps
+  WindowDeleteHotspot(WIN_ID, "list_scroll")
+  for i = 1, #WIN_LIST + 50 do
+    WindowDeleteHotspot(WIN_ID, "ship_" .. i)
+    WindowDeleteHotspot(WIN_ID, "grp_"  .. i)
+    WindowDeleteHotspot(WIN_ID, "own_"  .. i)
+  end
+
+  clampListScroll()
+  local y = LIST_Y
+  local rowsDrawn = 0
+
+  for i = WIN_SCROLL + 1, #WIN_LIST do
+    if rowsDrawn >= LIST_ROWS then break end
+    local item = WIN_LIST[i]
+    local rowIdx = i
+
+    if item.kind == "group" then
+      -- Group header (indent supported for nested groups)
+      local grpIndent = item.indent or 0
+      local grpColor  = (grpIndent > 0) and C_LABEL2 or C_HDR
+      WindowRectOp(WIN_ID, miniwin.rect_fill, LIST_X, y, LIST_W - 6, y + WIN_FH, C_SEP)
+      local arrow = collapsed[item.key] and "+" or "-"
+      WindowText(WIN_ID, WIN_FONT, arrow .. " " .. item.label,
+                 LIST_X + WIN_PAD + grpIndent, y, LIST_W - 7, 0, grpColor)
+      local hs = "grp_" .. rowIdx
+      WindowDeleteHotspot(WIN_ID, hs)
+      WindowAddHotspot(WIN_ID, hs, LIST_X, y, LIST_W - 6, y + WIN_FH,
+        "", "", "", "", "winGroupClick", "", miniwin.cursor_hand, 0)
+      WindowScrollwheelHandler(WIN_ID, hs, "winListScroll")
+
+    elseif item.kind == "owner" then
+      -- Owner row
+      local isSelected = (WIN_SEL_TYPE == "owner" and WIN_SELECTED == item.label:lower())
+      local bg = isSelected and C_SEL or (rowsDrawn % 2 == 0 and C_BG or C_ALTROW)
+      WindowRectOp(WIN_ID, miniwin.rect_fill, LIST_X, y, LIST_W - 6, y + WIN_FH, bg)
+      local maxW = LIST_W - 6 - item.indent - WIN_PAD
+      local label = item.label .. "  (" .. item.count .. ")"
+      WindowText(WIN_ID, WIN_FONT, trunc(label, maxW), LIST_X + item.indent, y, LIST_W - 7, 0,
+                 isSelected and C_LIME or C_WHITE)
+      local hs = "own_" .. rowIdx
+      WindowDeleteHotspot(WIN_ID, hs)
+      WindowAddHotspot(WIN_ID, hs, LIST_X, y, LIST_W - 6, y + WIN_FH,
+        "", "", "", "", "winOwnerClick", "", miniwin.cursor_hand, 0)
+      WindowScrollwheelHandler(WIN_ID, hs, "winListScroll")
+
+    else
+      -- Ship row
+      local s = item.ship
+      local isSelected = (WIN_SEL_TYPE == "ship" and WIN_SELECTED == s.name:lower())
+      local bg = isSelected and C_SEL
+                 or (rowsDrawn % 2 == 0 and C_BG or C_ALTROW)
+      WindowRectOp(WIN_ID, miniwin.rect_fill, LIST_X, y, LIST_W - 6, y + WIN_FH, bg)
+
+      local nameColor = isStale(s) and C_STALE
+                         or (isSelected and C_LIME)
+                         or (s.watched and C_WATCHED)
+                         or (s.pinned  and C_PINNED)
+                         or C_WHITE
+      local maxW = LIST_W - 6 - item.indent - WIN_PAD
+      WindowText(WIN_ID, WIN_FONT, trunc(s.name, maxW), LIST_X + item.indent, y, LIST_W - 7, 0, nameColor)
+
+      local hs = "ship_" .. rowIdx
+      WindowDeleteHotspot(WIN_ID, hs)
+      WindowAddHotspot(WIN_ID, hs, LIST_X, y, LIST_W - 6, y + WIN_FH,
+        "", "", "winRowOver", "winRowOut", "winShipMouseUp", "", miniwin.cursor_hand, 0)
+      WindowScrollwheelHandler(WIN_ID, hs, "winListScroll")
+    end
+
+    y = y + WIN_FH
+    rowsDrawn = rowsDrawn + 1
+  end
+
+  -- Scrollbar
+  if #WIN_LIST > LIST_ROWS then
+    local trackY = LIST_Y
+    local trackH = WIN_H - LIST_Y
+    local thumbH = math.max(8, trackH * LIST_ROWS / #WIN_LIST)
+    local thumbY = trackY + (trackH - thumbH) * WIN_SCROLL / math.max(1, #WIN_LIST - LIST_ROWS)
+    WindowRectOp(WIN_ID, miniwin.rect_fill, LIST_W - 5, trackY, LIST_W - 1, trackY + trackH, C_DIM2)
+    WindowRectOp(WIN_ID, miniwin.rect_fill, LIST_W - 5, thumbY, LIST_W - 1, thumbY + thumbH, C_HDR)
+  end
+
+end
+
+-- ---------------------------------------------------------------------------
+-- Draw right detail pane
+-- ---------------------------------------------------------------------------
+local function drawDetail()
+  WindowRectOp(WIN_ID, miniwin.rect_fill, DET_X, LIST_Y, WIN_W, WIN_H, C_BG)
+
+  -- Owner tab: show all ships for selected owner
+  if WIN_SEL_TYPE == "owner" and WIN_SELECTED then
+    local x    = DET_X + WIN_PAD
+    local maxW = DET_W - WIN_PAD * 2 - 6
+
+    -- Rebuild cache only when owner selection changes
+    if not ownerCache or ownerCache.ownerKey ~= WIN_SELECTED then
+      local ships = {}
+      for _, s in pairs(shipDB) do
+        if (s.owner or "Unknown"):lower() == WIN_SELECTED then
+          ships[#ships+1] = s
+        end
+      end
+      table.sort(ships, function(a,b) return a.name:lower() < b.name:lower() end)
+
+      -- Measure widest name once
+      local ncw = WindowTextWidth(WIN_ID, WIN_FONT, "Name")
+      for _, s in ipairs(ships) do
+        local w = WindowTextWidth(WIN_ID, WIN_FONT, s.name)
+        if w > ncw then ncw = w end
+      end
+      ncw = ncw + WIN_PAD * 2
+
+      local tcw  = math.floor((maxW - ncw) * 0.5)
+      local lx   = x + ncw + tcw  + WIN_PAD
+      local tcw = math.floor((maxW - ncw) * 0.5)
+      local rows = { { kind="hdr" } }
+      for _, s in ipairs(ships) do
+        local loc     = locStr(s.location, s.planet)
+        local typeStr = trunc(s.shiptype ~= "Unknown" and s.shiptype or "", tcw)
+        local locStr2 = trunc(loc, maxW - ncw - tcw - WIN_PAD)
+        rows[#rows+1] = {
+          kind     = "ship",
+          ship     = s,
+          nw       = WindowTextWidth(WIN_ID, WIN_FONT, s.name),
+          typeStr  = typeStr,
+          typeW    = WindowTextWidth(WIN_ID, WIN_FONT, typeStr),
+          locStr2  = locStr2,
+          locW     = WindowTextWidth(WIN_ID, WIN_FONT, locStr2),
+          loc      = loc,
+        }
+      end
+      if #ships == 0 then rows[#rows+1] = { kind="empty" } end
+      local vr   = math.floor((WIN_H - LIST_Y - WIN_FH - 6) / WIN_FH)
+
+      -- Find display name (properly cased) from first ship's owner field
+      local displayName = WIN_SELECTED
+      for _, s in ipairs(ships) do
+        if hasValue(s.owner) then displayName = s.owner; break end
+      end
+      ownerCache = {
+        ownerKey    = WIN_SELECTED,
+        displayName = displayName,
+        rows        = rows,
+        nameColW    = ncw,
+        typeColW    = tcw,
+        locX        = lx,
+        visRows     = vr,
+        maxDScr     = math.max(0, #rows - vr - 1),
+      }
+    end
+
+    local ownerRows = ownerCache.rows
+    local nameColW  = ownerCache.nameColW
+    local typeColW  = ownerCache.typeColW
+    local locX      = ownerCache.locX
+    local visRows   = ownerCache.visRows
+    local maxDScr   = ownerCache.maxDScr
+    WIN_DSCROLL     = math.min(math.max(WIN_DSCROLL, 0), maxDScr)
+
+    -- Single pane hotspot with manual hit testing
+    detHitMap = {}
+    WindowDeleteHotspot(WIN_ID, "det_scroll")
+    WindowAddHotspot(WIN_ID, "det_scroll", DET_X, LIST_Y, WIN_W, WIN_H,
+      "", "", "winDetClick", "", "", "", miniwin.cursor_arrow, 0)
+    WindowScrollwheelHandler(WIN_ID, "det_scroll", "winDetScroll")
+
+    -- Draw fixed header row
+    local y = LIST_Y + WIN_PAD
+    local ownerDisplay = (ownerCache and ownerCache.displayName) or WIN_SELECTED
+    WindowText(WIN_ID, WIN_FONT, "Ships owned by: " .. ownerDisplay,
+               x, y, 0, 0, C_HDR)
+    y = y + WIN_FH + 2
+    WindowLine(WIN_ID, x, y, DET_X + DET_W - WIN_PAD, y, C_SEP, miniwin.pen_solid, 1)
+    y = y + 4
+
+    -- Column headers
+    WindowText(WIN_ID, WIN_FONT, "Name",     x,                   y, 0, 0, C_LABEL2)
+    WindowText(WIN_ID, WIN_FONT, "Type",     x + nameColW,         y, 0, 0, C_LABEL2)
+    WindowText(WIN_ID, WIN_FONT, "Location", locX,                 y, 0, 0, C_LABEL2)
+    y = y + WIN_FH + 2
+    WindowLine(WIN_ID, x, y, DET_X + DET_W - WIN_PAD, y, C_SEP, miniwin.pen_solid, 1)
+    y = y + 2
+
+    -- Scrolled ship rows
+    local rowNum = 0
+    for i = WIN_DSCROLL + 1, #ownerRows do
+      if y + WIN_FH > WIN_H then break end
+      local r = ownerRows[i]
+      if r.kind == "empty" then
+        WindowText(WIN_ID, WIN_FONT, "No ships found.", x, y, 0, 0, C_DIM2)
+      elseif r.kind == "ship" then
+        local s  = r.ship
+        local bg = rowNum % 2 == 0 and C_BG or C_ALTROW
+        WindowRectOp(WIN_ID, miniwin.rect_fill, DET_X, y, WIN_W, y + WIN_FH, bg)
+        local nc      = isStale(s) and C_STALE or C_WHITE
+        local sc      = isStale(s) and C_STALE or C_SILVER
+        local gc      = isStale(s) and C_STALE or C_GRAY
+        WindowText(WIN_ID, WIN_FONT, s.name,       x,          y, x + nameColW - WIN_PAD,  0, nc)
+        WindowText(WIN_ID, WIN_FONT, r.typeStr,    x+nameColW, y, x + nameColW + typeColW, 0, sc)
+        WindowText(WIN_ID, WIN_FONT, r.locStr2,    locX,       y, WIN_W - 6,               0, gc)
+        -- Hit map entries: name, type, location
+        detHitMap[#detHitMap+1] = { y1=y, y2=y+WIN_FH, x1=x,          x2=x+r.nw,           link={ kind="ship",     key=s.name:lower() } }
+        if s.shiptype ~= "Unknown" then
+          detHitMap[#detHitMap+1] = { y1=y, y2=y+WIN_FH, x1=x+nameColW, x2=x+nameColW+r.typeW, link={ kind="type",     value=s.shiptype } }
+        end
+        if hasValue(s.location) then
+          detHitMap[#detHitMap+1] = { y1=y, y2=y+WIN_FH, x1=locX,       x2=locX+r.locW,        link={ kind="location", location=s.location, planet=s.planet } }
+        end
+        rowNum = rowNum + 1
+      end
+      y = y + WIN_FH
+    end
+
+    -- Scrollbar for owner pane
+    local shipCount = #ownerRows - 1  -- subtract header row
+    if shipCount > visRows then
+      local trackH = WIN_H - LIST_Y
+      local thumbH = math.max(8, trackH * visRows / shipCount)
+      local thumbY = LIST_Y + (trackH - thumbH) * WIN_DSCROLL / math.max(1, maxDScr)
+      WindowRectOp(WIN_ID, miniwin.rect_fill, WIN_W - 5, LIST_Y, WIN_W - 1, WIN_H, C_DIM2)
+      WindowRectOp(WIN_ID, miniwin.rect_fill, WIN_W - 5, thumbY, WIN_W - 1, thumbY + thumbH, C_HDR)
+    end
+
+    return
+  end
+
+  local s = WIN_SEL_TYPE == "ship" and WIN_SELECTED and shipDB[WIN_SELECTED]
+
+  if not s then
+    local msg = WIN_TAB == "owner" and "Click an owner to view their ships." or "Click a ship to view details."
+    local mw = WindowTextWidth(WIN_ID, WIN_FONT, msg)
+    WindowText(WIN_ID, WIN_FONT, msg,
+               DET_X + (DET_W - mw) / 2,
+               LIST_Y + (WIN_H - LIST_Y) / 2,
+               0, 0, C_DIM2)
+    return
+  end
+
+  -- Build all detail lines into a table, then apply dscroll
+  local lines = {}
+  local function addLine(label, value, vc, lc, link)
+    lines[#lines+1] = { label=label, value=value, vc=vc or C_WHITE, lc=lc or C_LABEL2, link=link }
+  end
+  local function addBlank() lines[#lines+1] = { blank=true } end
+  local function addSub(text, c, link)
+    lines[#lines+1] = { sub=text, c=c or C_PREV, link=link }
+  end
+  local function addHdr(text)
+    lines[#lines+1] = { hdr=text }
+  end
+
+  if s.notes and s.notes ~= "" then
+    addLine("Note", s.notes, C_LIME, C_LABEL2)
+  end
+  addLine("Name",     s.name,     C_WHITE,  C_LABEL2)
+  addLine("Type",     s.shiptype, C_SILVER, C_LABEL2,
+          { kind="type", value=s.shiptype })
+  addLine("Owner",    s.owner,    C_LIME,   C_LABEL2,
+          { kind="owner", value=s.owner })
+
+  -- Previous owners
+  local oh = s.ownerHistory or {}
+  if #oh > 1 then
+    for i = 2, #oh do
+      addSub("  prev: " .. oh[i].owner .. "  (" .. timeAgo(oh[i].updated_t) .. ")", C_PREV,
+             { kind="owner", value=oh[i].owner })
+    end
+  end
+
+  addBlank()
+  if hasValue(s.planet) then
+    addLine("Planet",   s.planet,   C_WHITE, C_LABEL2, { kind="planet",   planet=s.planet })
+  end
+  if hasValue(s.location) then
+    addLine("Dock",     s.location, C_WHITE, C_LABEL2, { kind="location", location=s.location, planet=s.planet })
+  end
+  if not hasValue(s.planet) and not hasValue(s.location) then
+    addLine("Location", "Unknown",  C_DIM2,  C_LABEL2)
+  end
+  addLine("Last seen", s.updated .. "  (" .. timeAgo(s.updated_t) .. ")", C_GRAY)
+  if isStale(s) then
+    addSub("  [STALE - not seen in 90+ days]", rgb("red"))
+  end
+
+  -- Location history (deduplicated pad sightings)
+  local hist = s.history or {}
+  if #hist > 1 then
+    addBlank()
+    addHdr("Location History")
+    for i = 2, math.min(#hist, 8) do
+      local h = hist[i]
+      local parts = {}
+      if hasValue(h.planet)   then parts[#parts+1] = { h.planet,   { kind="planet",   planet=h.planet } } end
+      if hasValue(h.location) then parts[#parts+1] = { h.location, { kind="location", location=h.location, planet=h.planet } } end
+      local timeStr = "  (" .. timeAgo(h.updated_t) .. ")"
+      if #parts == 0 then
+        addSub("  Unknown" .. timeStr, C_PREV)
+      elseif #parts == 1 then
+        addSub("  " .. parts[1][1] .. timeStr, C_PREV, parts[1][2])
+      else
+        addSub("  " .. parts[1][1], C_PREV, parts[1][2])
+        addSub("  " .. parts[2][1] .. timeStr, C_PREV, parts[2][2])
+      end
+    end
+    if #hist > 8 then
+      addSub("  (" .. (#hist - 8) .. " more -- use shipdb history)", C_DIM2)
+    end
+  end
+
+  -- Locate log (every individual locate result)
+  local llog = locateLog[WIN_SELECTED] or {}
+  if #llog > 0 then
+    addBlank()
+    addHdr("Locate Log (" .. #llog .. " sightings)")
+    for i = 1, math.min(#llog, 15) do
+      local e = llog[i]
+      local timeStr = "  (" .. timeAgo(e.updated_t) .. ")"
+      -- Timestamp header for this sighting
+      addSub("  " .. (e.updated or "?") .. "  " .. timeStr, C_DIM2)
+      if hasValue(e.owner) then
+        addSub("    Owner:  " .. e.owner, C_PREV)
+      end
+      if hasValue(e.planet) then
+        addSub("    Planet: " .. e.planet, C_PREV, { kind="planet", planet=e.planet })
+      end
+      if hasValue(e.location) then
+        addSub("    Dock:   " .. e.location, C_PREV, { kind="location", location=e.location, planet=e.planet })
+      end
+    end
+    if #llog > 15 then
+      addSub("  (" .. (#llog - 15) .. " more)", C_DIM2)
+    end
+  end
+
+  local totalLines = #lines
+  clampDetScroll(totalLines)
+
+  local y = LIST_Y + WIN_PAD
+  local x = DET_X + WIN_PAD
+  local maxW = DET_W - WIN_PAD * 2 - 6
+
+  -- Single hotspot covers the whole detail pane, handles clicks and scroll
+  WindowDeleteHotspot(WIN_ID, "det_scroll")
+  WindowAddHotspot(WIN_ID, "det_scroll", DET_X, LIST_Y, WIN_W, WIN_H,
+    "", "", "winDetClick", "", "", "", miniwin.cursor_arrow, 0)
+  WindowScrollwheelHandler(WIN_ID, "det_scroll", "winDetScroll")
+
+  -- Build hit map for link regions
+  detHitMap = {}
+
+  for i = WIN_DSCROLL + 1, totalLines do
+    if y + WIN_FH > WIN_H then break end
+    local ln = lines[i]
+    if ln.blank then
+      WindowRectOp(WIN_ID, miniwin.rect_fill, DET_X, y, WIN_W, y + WIN_FH, C_BG)
+      y = y + math.floor(WIN_FH / 2)
+    elseif ln.hdr then
+      WindowRectOp(WIN_ID, miniwin.rect_fill, DET_X, y, WIN_W, y + WIN_FH, C_BG)
+      WindowLine(WIN_ID, x, y + WIN_FH - 2, x + maxW, y + WIN_FH - 2, C_SEP, miniwin.pen_solid, 1)
+      WindowText(WIN_ID, WIN_FONT, ln.hdr, x, y, WIN_W - 6, 0, C_HDR)
+      y = y + WIN_FH
+    elseif ln.sub then
+      WindowRectOp(WIN_ID, miniwin.rect_fill, DET_X, y, WIN_W, y + WIN_FH, C_BG)
+      WindowText(WIN_ID, WIN_FONT, trunc(ln.sub, maxW), x, y, WIN_W - 6, 0, ln.c)
+      if ln.link then
+        local tw = WindowTextWidth(WIN_ID, WIN_FONT, trunc(ln.sub, maxW))
+        detHitMap[#detHitMap+1] = { y1=y, y2=y+WIN_FH, x1=x, x2=x+tw, link=ln.link }
+
+      end
+      y = y + WIN_FH
+    else
+      -- label: value
+      local lbl = ln.label .. ": "
+      local lw  = WindowTextWidth(WIN_ID, WIN_FONT, lbl)
+      local val = trunc(ln.value or "", maxW - lw)
+      WindowRectOp(WIN_ID, miniwin.rect_fill, DET_X, y, WIN_W, y + WIN_FH, C_BG)
+      WindowText(WIN_ID, WIN_FONT, lbl, x, y, WIN_W - 6, 0, ln.lc)
+      WindowText(WIN_ID, WIN_FONT, val, x + lw, y, WIN_W - 6, 0, ln.vc)
+      if ln.link then
+        local vw = WindowTextWidth(WIN_ID, WIN_FONT, val)
+        detHitMap[#detHitMap+1] = { y1=y, y2=y+WIN_FH, x1=x+lw, x2=x+lw+vw, link=ln.link }
+
+      end
+      y = y + WIN_FH
+    end
+  end
+
+  -- Detail scrollbar
+  local visLines = math.floor((WIN_H - LIST_Y) / WIN_FH)
+  if totalLines > visLines then
+    local trackH = WIN_H - LIST_Y
+    local thumbH = math.max(8, trackH * visLines / totalLines)
+    local thumbY = LIST_Y + (trackH - thumbH) * WIN_DSCROLL / math.max(1, totalLines - visLines)
+    WindowRectOp(WIN_ID, miniwin.rect_fill, WIN_W - 5, LIST_Y, WIN_W - 1, WIN_H, C_DIM2)
+    WindowRectOp(WIN_ID, miniwin.rect_fill, WIN_W - 5, thumbY, WIN_W - 1, thumbY + thumbH, C_HDR)
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Main draw
+-- ---------------------------------------------------------------------------
+local function drawWindow()
+  WindowRectOp(WIN_ID, miniwin.rect_fill, 0, 0, WIN_W, WIN_H, C_BG)
+  drawTitleBar()
+  drawTabs()
+  drawFilterBar()
+  drawList()
+  WindowRectOp(WIN_ID, miniwin.rect_fill, DIV_X, LIST_Y, DIV_X + DIV_W, WIN_H, C_DIVIDER)
+  drawDetail()
+  WindowShow(WIN_ID, true)
+  WindowSetZOrder(WIN_ID, 1)
+end
+
+-- Partial redraws for scroll performance
+local function redrawList()
+  WindowRectOp(WIN_ID, miniwin.rect_fill, LIST_X, TITLE_H + TAB_H, DET_X, WIN_H, C_BG)
+  drawFilterBar()
+  drawList()
+  drawHistoryDropdown()
+  WindowRectOp(WIN_ID, miniwin.rect_fill, DIV_X, LIST_Y, DIV_X + DIV_W, WIN_H, C_DIVIDER)
+  WindowShow(WIN_ID, true)
+  WindowSetZOrder(WIN_ID, 1)
+end
+
+local function redrawDetail()
+  drawDetail()
+  WindowShow(WIN_ID, true)
+  WindowSetZOrder(WIN_ID, 1)
+end
+
+-- ---------------------------------------------------------------------------
+-- Hotspot callbacks
+-- ---------------------------------------------------------------------------
+function winClose(flags, hs)
+  WIN_VISIBLE = false
+  SetVariable("shipdbWindowVisible", "false")
+  WindowShow(WIN_ID, false)
+  ColourNote(C_ALERT, "", "[ShipDB] Window hidden.")
+end
+
+function winTabClick(flags, hs)
+  local newTab = hs:match("tab_(.+)")
+  if newTab == WIN_TAB then
+    -- Same tab clicked: toggle sort direction
+    sortDir = sortDir * -1
+  else
+    WIN_TAB      = newTab
+    WIN_SELECTED = nil
+    WIN_SEL_TYPE = nil
+    WIN_MERGE_SRC = nil
+    sortDir      = 1  -- reset to ascending on tab switch
+  end
+  WIN_SCROLL   = 0
+  WIN_DSCROLL  = 0
+  buildList()
+  drawWindow()
+end
+
+function winGroupClick(flags, hs)
+  local idx = tonumber(hs:match("grp_(%d+)"))
+  if idx then
+    local item = WIN_LIST[idx]
+    if item and item.kind == "group" then
+      collapsed[item.key] = not collapsed[item.key]
+      buildList()
+      drawWindow()
+    end
+  end
+end
+
+function winRowOver(flags, hs) end
+function winRowOut(flags, hs) end
+
+function winHistToggle(flags, hs)
+  showHistory = not showHistory
+  redrawList()
+end
+
+function winHistClick(flags, hs)
+  local idx = tonumber(hs:match("hist_(%d+)"))
+  if not idx or not searchHistory[idx] then return end
+  WIN_FILTER   = searchHistory[idx]
+  WIN_SCROLL   = 0
+  WIN_SELECTED = nil
+  WIN_SEL_TYPE = nil
+  ownerCache   = nil
+  showHistory  = false
+  buildList()
+  drawWindow()
+end
+
+function winFilterClick(flags, hs)
+  if bit.band(flags, miniwin.hotspot_got_rh_mouse) ~= 0 then
+    -- Right-click clears the filter
+    if WIN_FILTER == "" then return end
+    WIN_FILTER   = ""
+    WIN_SCROLL   = 0
+    WIN_SELECTED = nil
+    WIN_SEL_TYPE = nil
+    ownerCache   = nil
+    buildList()
+    drawWindow()
+  else
+    -- Left-click opens input box
+    local input = utils.inputbox("Filter ships (leave blank to clear):", "Filter", WIN_FILTER)
+    if input == nil then return end  -- cancelled
+    local term = Trim(input)
+    if term ~= "" and searchHistory[1] ~= term then
+      table.insert(searchHistory, 1, term)
+      if #searchHistory > 10 then table.remove(searchHistory) end
+    end
+    WIN_FILTER   = term
+    WIN_SCROLL   = 0
+    WIN_SELECTED = nil
+    WIN_SEL_TYPE = nil
+    ownerCache   = nil
+    buildList()
+    drawWindow()
+  end
+end
+
+
+function rebuildWatchTrigger()
+  local names = {}
+  for _, s in pairs(shipDB) do
+    if s.watched then
+      local escaped = s.name:gsub("([%(%)%.%+%-%*%?%[%]%^%$%%])", "\\%1")
+      names[#names+1] = escaped
+    end
+  end
+  if #names == 0 then
+    EnableTrigger("ShipDBWatchTrigger", false)
+  else
+    local pattern = "(" .. table.concat(names, "|") .. ")"
+    local rc1 = SetTriggerOption("ShipDBWatchTrigger", "match", pattern)
+    local rc2 = EnableTrigger("ShipDBWatchTrigger", true)
+
+  end
+end
+
+function winShipMouseUp(flags, hs)
+  local idx = tonumber(hs:match("ship_(%d+)"))
+  if not idx then return end
+  local item = WIN_LIST[idx]
+  if not item or item.kind ~= "ship" then return end
+  local s = item.ship
+  if bit.band(flags, miniwin.hotspot_got_rh_mouse) ~= 0 then
+    -- Build context menu
+    local pinLabel   = s.pinned  and "Unpin"   or "Pin to top"
+    local watchLabel = s.watched and "Unwatch" or "Watch"
+    local menu
+    if WIN_MERGE_SRC and WIN_MERGE_SRC ~= s.name:lower() then
+      local srcName = shipDB[WIN_MERGE_SRC] and shipDB[WIN_MERGE_SRC].name or WIN_MERGE_SRC
+      menu = "Locate " .. s.name
+           .. "|" .. pinLabel .. " " .. s.name
+           .. "|" .. watchLabel .. " " .. s.name
+           .. "|Edit note..."
+           .. "|Merge '" .. srcName .. "' into '" .. s.name .. "'"
+           .. "|Cancel Merge"
+           .. "|<|-"
+           .. "|Delete " .. s.name
+    else
+      menu = "Locate " .. s.name
+           .. "|" .. pinLabel .. " " .. s.name
+           .. "|" .. watchLabel .. " " .. s.name
+           .. "|Edit note..."
+           .. "|Merge from another ship..."
+           .. "|<|-"
+           .. "|Delete " .. s.name
+    end
+    local result = WindowMenu(WIN_ID,
+      WindowInfo(WIN_ID, 14), WindowInfo(WIN_ID, 15), menu)
+    if result == "Locate " .. s.name then
+      Execute("locateship " .. s.name)
+    elseif result == "Pin to top " .. s.name or result == "Unpin " .. s.name then
+      local key = s.name:lower()
+      if shipDB[key] then
+        shipDB[key].pinned = not shipDB[key].pinned
+        saveDB()
+        buildList()
+        drawWindow()
+      end
+    elseif result == "Watch " .. s.name or result == "Unwatch " .. s.name then
+      local key = s.name:lower()
+      if shipDB[key] then
+        shipDB[key].watched = not shipDB[key].watched
+        saveDB()
+        rebuildWatchTrigger()
+        ColourNote(shipDB[key].watched and "yellow" or "gray", "",
+          "[ShipDB] " .. (shipDB[key].watched and "Watching" or "No longer watching") .. ": " .. s.name)
+        buildList()
+        drawWindow()
+      end
+    elseif result == "Edit note..." then
+      local key = s.name:lower()
+      if shipDB[key] then
+        local current = shipDB[key].notes or ""
+        local note = utils.inputbox("Note for " .. s.name .. ":", "Edit Note", current)
+        if note ~= nil then
+          shipDB[key].notes = Trim(note)
+          saveDB()
+          if WIN_SELECTED == key then drawWindow() end
+        end
+      end
+    elseif result == "Merge from another ship..." then
+      WIN_MERGE_SRC = s.name:lower()
+      ColourNote(C_STORED, "", "[ShipDB] Merge: right-click the SOURCE ship to merge into '" .. s.name .. "'")
+      drawWindow()
+    elseif result:find("^Merge '") then
+      -- Complete merge: src into this ship (dst)
+      Execute("shipdbmerge '" .. (shipDB[WIN_MERGE_SRC] and shipDB[WIN_MERGE_SRC].name or WIN_MERGE_SRC) .. "' '" .. s.name .. "'")
+      WIN_MERGE_SRC = nil
+      WIN_SELECTED  = s.name:lower()
+      WIN_SEL_TYPE  = "ship"
+    elseif result == "Cancel Merge" then
+      WIN_MERGE_SRC = nil
+      ColourNote(C_DIM, "", "[ShipDB] Merge cancelled.")
+      drawWindow()
+    elseif result == "Delete " .. s.name then
+      Execute("shipdbdel " .. s.name)
+    end
+  else
+    local key = s.name:lower()
+    if WIN_SEL_TYPE == "ship" and WIN_SELECTED == key then
+      WIN_SELECTED = nil
+      WIN_SEL_TYPE = nil
+    else
+      WIN_SELECTED = key
+      WIN_SEL_TYPE = "ship"
+    end
+    WIN_DSCROLL  = 0
+    WIN_MERGE_SRC = nil
+    drawWindow()
+  end
+end
+
+function winOwnerClick(flags, hs)
+  local idx = tonumber(hs:match("own_(%d+)"))
+  if idx then
+    local item = WIN_LIST[idx]
+    if item and item.kind == "owner" then
+      local key = item.label:lower()
+      if WIN_SEL_TYPE == "owner" and WIN_SELECTED == key then
+        WIN_SELECTED = nil
+        WIN_SEL_TYPE = nil
+      else
+        WIN_SELECTED = key
+        WIN_SEL_TYPE = "owner"
+      end
+      WIN_DSCROLL = 0
+      drawWindow()
+    end
+  end
+end
+
+function onWatchTrigger(name, line, wildcards)
+  if roomScanActive then return end  -- pad lines handled by flushScanLine
+  -- Parse the line into type and ship names, render with full colors
+  local shiptype, namesStr = line:match("^(.+):%s+(.+)$")
+  if not shiptype then return end
+  -- Check if any watched ship is in this line
+  local hasWatch = false
+  for _, s in pairs(shipDB) do
+    if s.watched and line:find(s.name, 1, true) then hasWatch = true; break end
+  end
+  if not hasWatch then return end
+  -- Build colored output same as flushScanLine
+  local names = {}
+  for token in namesStr:gmatch("[^,]+") do
+    names[#names+1] = stripShipName(token)
+  end
+  local parts = { "&C" .. shiptype .. ": " }
+  for i, shipname in ipairs(names) do
+    local existing = shipDB[shipname:lower()]
+    local isWatched = existing and existing.watched
+    local code = isWatched and "&Y" or ((i % 2 == 1) and "&037" or "&116")
+    local ownerStr = (existing and hasValue(existing.owner)) and existing.owner or nil
+    local suffix = ""
+    if isWatched and ownerStr then suffix = "&P (" .. ownerStr .. ")&Y" end
+    local sep = (i < #names) and "&z, " or ""
+    parts[#parts+1] = code .. shipname .. suffix .. sep
+  end
+  renderColourString(table.concat(parts) .. "&w")
+  Note("")
+end
+
+function winDetClick(flags, hs)
+  local wleft   = tonumber(WindowInfo(WIN_ID, 10)) or 0
+  local wtop    = tonumber(WindowInfo(WIN_ID, 11)) or 0
+  local mx      = (tonumber(WindowInfo(WIN_ID, 17)) or 0) - wleft
+  local my      = (tonumber(WindowInfo(WIN_ID, 18)) or 0) - wtop
+  local isRight = bit.band(flags, miniwin.hotspot_got_rh_mouse) ~= 0
+  for _, h in ipairs(detHitMap) do
+    if my >= h.y1 and my < h.y2 and mx >= h.x1 and mx < h.x2 then
+      if isRight and h.link.kind == "ship" then
+        local s = shipDB[h.link.key]
+        if s then winShipRightClick(s.name) end
+      elseif not isRight then
+        winDetLinkClick(flags, h.link)
+      end
+      return
+    end
+  end
+end
+
+function winDetLinkClick(flags, linkOrHs)
+  local link = type(linkOrHs) == "table" and linkOrHs or nil
+  if not link then return end
+  if link.kind == "owner" then
+    WIN_TAB      = "owner"
+    WIN_SELECTED = link.value:lower()
+    WIN_SEL_TYPE = "owner"
+    WIN_SCROLL   = 0
+    WIN_DSCROLL  = 0
+    ownerCache   = nil
+    buildList()
+    -- Scroll list to the owner
+    for i, item in ipairs(WIN_LIST) do
+      if item.kind == "owner" and item.label:lower() == WIN_SELECTED then
+        WIN_SCROLL = math.max(0, i - math.floor(LIST_ROWS / 2))
+        break
+      end
+    end
+    drawWindow()
+  elseif link.kind == "planet" then
+    WIN_TAB      = "planet"
+    WIN_SELECTED = nil
+    WIN_SEL_TYPE = nil
+    WIN_SCROLL   = 0
+    WIN_DSCROLL  = 0
+    local pgkey  = "grp_planet_" .. (link.planet or ""):lower()
+    -- Collapse ALL planet and location groups, expand only this planet
+    for k in pairs(collapsed) do
+      if k:find("^grp_planet_") or k:find("^grp_loc_") then collapsed[k] = true end
+    end
+    collapsed[pgkey] = false
+    buildList()
+    for i, item in ipairs(WIN_LIST) do
+      if item.kind == "group" and item.key == pgkey then
+        WIN_SCROLL = math.max(0, i - 1)
+        break
+      end
+    end
+    drawWindow()
+  elseif link.kind == "location" then
+    WIN_TAB      = "planet"
+    WIN_SELECTED = nil
+    WIN_SEL_TYPE = nil
+    WIN_SCROLL   = 0
+    WIN_DSCROLL  = 0
+    local pgkey  = "grp_planet_" .. (link.planet or ""):lower()
+    local lgkey  = "grp_loc_" .. (link.planet or ""):lower() .. "_" .. (link.location or ""):lower()
+    -- Collapse ALL planet and location groups, expand only this planet and this dock
+    for k in pairs(collapsed) do
+      if k:find("^grp_planet_") or k:find("^grp_loc_") then collapsed[k] = true end
+    end
+    collapsed[pgkey] = false
+    collapsed[lgkey] = false
+    buildList()
+    for i, item in ipairs(WIN_LIST) do
+      if item.kind == "group" and item.key == lgkey then
+        WIN_SCROLL = math.max(0, i - 2)
+        break
+      end
+    end
+    drawWindow()
+  elseif link.kind == "ship" then
+    WIN_SELECTED = link.key
+    WIN_SEL_TYPE = "ship"
+    WIN_DSCROLL  = 0
+    drawWindow()
+  elseif link.kind == "type" then
+    WIN_TAB      = "type"
+    WIN_SELECTED = nil
+    WIN_SEL_TYPE = nil
+    WIN_SCROLL   = 0
+    WIN_DSCROLL  = 0
+    local gkey = "grp_" .. (link.value or ""):lower()
+    collapsed[gkey] = false
+    buildList()
+    for i, item in ipairs(WIN_LIST) do
+      if item.kind == "group" and item.key == gkey then
+        WIN_SCROLL = math.max(0, i - 2)
+        break
+      end
+    end
+    drawWindow()
+  end
+end
+
+function winShipRightClick(shipname)
+  Execute("locateship " .. shipname)
+end
+
+function winListScroll(flags, hs)
+  if bit.band(flags, 0x100) ~= 0 then
+    WIN_SCROLL = WIN_SCROLL + 3
+  else
+    WIN_SCROLL = WIN_SCROLL - 3
+  end
+  clampListScroll()
+  redrawList()
+end
+
+function winDetScroll(flags, hs)
+  if bit.band(flags, 0x100) ~= 0 then
+    WIN_DSCROLL = WIN_DSCROLL + 2
+  else
+    WIN_DSCROLL = WIN_DSCROLL - 2
+  end
+  redrawDetail()
+end
+
+-- (window startup runs at top level below)
+
+function cmdWindow(name, line, args)
+  local arg = Trim(args and args["arg"] or ""):lower()
+  if arg == "reset" then
+    -- Force window to screen centre
+    local sw = GetInfo(281) or 1920
+    local sh = GetInfo(280) or 1080
+    local wx = math.floor((sw - WIN_W) / 2)
+    local wy = math.floor((sh - WIN_H) / 2)
+    WindowCreate(WIN_ID, wx, wy, WIN_W, WIN_H,
+                 miniwin.pos_center_all, miniwin.create_absolute_location, C_BG)
+    WindowFont(WIN_ID, WIN_FONT, GetInfo(20), GetInfo(243))
+    movewindow.add_drag_handler(WIN_ID, 0, 0, WIN_W, TITLE_H)
+    WIN_VISIBLE = true
+    SetVariable("shipdbWindowVisible", "true")
+    buildList()
+    drawWindow()
+    WindowShow(WIN_ID, true)
+    ColourNote(C_STORED, "", "[ShipDB] Window reset to centre.")
+    return
+  end
+  WIN_VISIBLE = not WIN_VISIBLE
+  SetVariable("shipdbWindowVisible", tostring(WIN_VISIBLE))
+  if WIN_VISIBLE then
+    buildList()
+    WIN_SCROLL  = 0
+    WIN_DSCROLL = 0
+    drawWindow()
+    WindowShow(WIN_ID, true)
+    WindowSetZOrder(WIN_ID, 1)
+    ColourNote(C_STORED, "", "[ShipDB] Window shown.")
+  else
+    WindowShow(WIN_ID, false)
+    ColourNote(C_ALERT, "", "[ShipDB] Window hidden.")
+  end
+end
+
+local function refreshWindow()
+  if WIN_VISIBLE then
+    buildList()
+    clampListScroll()
+    drawWindow()
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Plugin lifecycle
+-- ---------------------------------------------------------------------------
+
+function OnPluginInstall()
+  EnableTriggerGroup("ShipDBLocateCapture", false)
+  EnableTriggerGroup("ShipDBScan",          false)
+  EnableTriggerGroup("ShipDBShipLines",     false)
+  -- Mid-session reinstall: MSDP won't resend CHARACTERNAME, so load directly
+  local c = (getmsdp("CHARACTERNAME") or ""):lower()
+  if c ~= "" then
+    currentChar = c
+    loadDB(true)
+    rebuildWatchTrigger()
+    refreshWindow()
+  end
+end
+
+-- Reload the correct character's DB once MSDP CHARACTERNAME arrives
+function checkCharacterInstall()
+  -- Only load if we don't already have a character loaded
+  if currentChar ~= "" then return end
+  local c = (getmsdp("CHARACTERNAME") or ""):lower()
+  if c ~= "" then
+    currentChar = c
+    loadDB(true)
+    rebuildWatchTrigger()
+    refreshWindow()
+  end
+end
+
+function OnPluginBroadcast(msg, id, name, text)
+  if msg == 91 and text == "CHARACTERNAME" then
+    local newChar = (getmsdp("CHARACTERNAME") or ""):lower()
+    if newChar ~= "" and newChar ~= currentChar then
+      currentChar = newChar
+      ownerCache  = nil
+      locateLog   = {}
+      loadDB(true)
+      rebuildWatchTrigger()
+      refreshWindow()
+    end
+  end
+end
+
+function OnPluginSaveState()
+  saveDB()
+  movewindow.save_state(WIN_ID)
+end
+
+-- ============================================================
+-- Window startup (top-level, runs when plugin loads)
+-- ============================================================
+
+-- Initial create so we can measure the font
+WindowCreate(WIN_ID, 0, 0, WIN_W, WIN_H, miniwin.pos_center_all, 0, C_BG)
+WindowFont(WIN_ID, WIN_FONT, GetInfo(20), GetInfo(243))
+WIN_FH = WindowFontInfo(WIN_ID, WIN_FONT, 1)
+if WIN_FH <= 0 then WIN_FH = 14 end
+setGeometry()
+
+-- Install movewindow to restore saved position
+local _wininfo = movewindow.install(WIN_ID, miniwin.pos_top_right, miniwin.create_absolute_location, false, nil, nil, {x=100, y=100})
+
+-- Use saved position, but fall back to safe default if window would be off-screen
+local _wx = _wininfo.window_left or 0
+local _wy = _wininfo.window_top  or 0
+local _sw = GetInfo(281) or 1920  -- screen width
+local _sh = GetInfo(280) or 1080  -- screen height
+if _wx < 0 or _wx + WIN_W > _sw or _wy < 0 or _wy + WIN_H > _sh then
+  _wx = math.floor((_sw - WIN_W) / 2)
+  _wy = math.floor((_sh - WIN_H) / 2)
+end
+
+-- Recreate at correct size and position
+WindowCreate(WIN_ID, _wininfo.window_left, _wininfo.window_top, WIN_W, WIN_H,
+  _wininfo.window_mode, _wininfo.window_flags, C_BG)
+WindowFont(WIN_ID, WIN_FONT, GetInfo(20), GetInfo(243))
+WIN_FH = WindowFontInfo(WIN_ID, WIN_FONT, 1)
+if WIN_FH <= 0 then WIN_FH = 14 end
+setGeometry()
+movewindow.add_drag_handler(WIN_ID, 0, 0, WIN_W, TITLE_H)
+
+WIN_VISIBLE = (GetVariable("shipdbWindowVisible") == "true")
+buildList()
+WindowShow(WIN_ID, WIN_VISIBLE)
+if WIN_VISIBLE then
+  drawWindow()
+end
+WindowSetZOrder(WIN_ID, 1)
+
+]]>
+</script>
+
+</muclient>

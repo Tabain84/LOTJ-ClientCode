@@ -1,0 +1,1109 @@
+<?xml version="1.0" encoding="iso-8859-1" ?> 
+<!DOCTYPE muclient> 
+<muclient>
+<plugin name="LotJShopDB" author="Tabain" id="d81f71a4639d9e0a1e753017" language="Lua" purpose="LotJ Shop Equipment Database" save_state="y" requires="4.73" version="1.0">
+<description trim="y">
+<![CDATA[ 
+  This plugin allows storing of gear sold in shops, saving it to a local database for later searching and printing.
+  This plugin saves gear shop locations and collects gear stats which can then be searched and displayed, or equipment stats overlaid onto your worn equipment.
+  Use `shophelp` for detailed information about what commands this plugin offers.
+  ]]> 
+  </description>
+  </plugin>
+<!--   Get our standard constants   --> 
+  <include name="constants.lua" /> 
+<!--   Triggers    --> 
+<triggers> 
+  <!-- Shop equipment storing triggers -->
+  <trigger name="shopBegin" script="beginShop" match="^\(Ref\) \[Price(\s+)?\] \[Category(\s+)?\]( \[ Compare \])? Item$" regexp="y" enabled="y" group="LotJShopStart" sequence="100" />
+  <trigger name="shopCaptureItem" script="captureShopItem" match="^\((.*)\) \[(?P<price>[\s\d,]+)\] \[(?P<category>.*?)\]( \[(?P<compare>.*)\])? (?P<item>.*)$" regexp="y" enabled="n" keep_evaluating="y" group="LotJShopGrab" sequence="100" />
+  <trigger name="shopOverlayItem" script="overlayItem" match="^\((.*)\) \[(?P<price>[\s\d,]+)\] \[(?P<category>.*?)\]( \[(?P<compare>.*)\])? (?P<item>.*)$" regexp="y" enabled="n" keep_evaluating="y" group="LotJShopOverlay" sequence="100" />
+  <trigger name="shopEnd" script="endShop" match="^$" regexp="y" enabled="n" group="LotJShopGrab" sequence="100" />
+  <!-- Equipment stat storing aliases -->
+  <trigger name="examineStart" script="examineStart" match="^This is (?P<item>.*).$" regexp="y" enabled="n" group="LotJShopExamineStart" sequence="100" />
+  <trigger name="vendorExamineStart" script="examineStart" match="^(.*) allows you a close up look of (?P<item>.*).$" regexp="y" enabled="n" group="LotJShopExamineStart" sequence="100" />
+  <trigger name="examineGrabStat" script="examineFoundStat" match="^Affects (?P<stat>.*) by (?P<amount>.*)\.?$" regexp="y" enabled="n" group="LotJShopExamine" sequence="100" />
+  <trigger name="examineGrabCyber" script="examineFoundCyber" match="^This will enhance a patient with\: (?P<stat>.*)" regexp="y" enabled="n" group="LotJShopExamine" sequence="100" />
+  <trigger name="examineGrabWeight" script="examineFoundWeight" match="^Item Weight: (?P<weight>.*)$" regexp="y" enabled="n" group="LotJShopExamine" sequence="100" />
+  <trigger name="examineWearloc" script="examineFoundWearloc" match="^Wear locations: (?P<wearlocs>.*)$" regexp="y" enabled="n" group="LotJShopExamine" sequence="100" />
+  <trigger name="examineCharge" script="examineFoundCharge" match="^It has (?P<amount>.*) units of charge remaining\.$" regexp="y" enabled="n" group="LotJShopExamine" sequence="100" />
+  <trigger name="examineStop" script="examineStop" match="^$" regexp="y" enabled="n" keep_evaluating="y" group="LotJShopExamine" sequence="100" />
+  <!-- Worn equipment stat overlay triggers -->
+
+  <trigger name="overlayStart" script="overlayStart" match="^(You are (using|carrying)|(.*) contains):$" regexp="y" enabled="n" group="LotJOverlayStart" sequence="100" />
+  <trigger name="wornOverlayItem" script="overlayItem" match="^\<(.*)\> (?P<item>.*)$" regexp="y" enabled="n" group="LotJWornOverlay" sequence="100" />
+  <trigger name="wornOverlayStop" script="wornOverlayStop" match="^$" regexp="y" enabled="n" keep_evaluating="y" group="LotJWornOverlay" sequence="100" />
+  <trigger name="heldOverlayItem" script="overlayItem" match="^(\s+)(?P<item>.*)$" regexp="y" enabled="n" group="LotJHeldOverlay" sequence="100" />
+  <trigger name="heldOverlayStop" script="heldOverlayStop" match="^$" regexp="y" enabled="n" keep_evaluating="y" group="LotJHeldOverlay" sequence="100" />
+
+
+  </triggers>
+<!--   Aliases    --> 
+<aliases>
+  <!-- Shop equipment aliases -->
+  <alias name="shopToggle" script="toggleShop" match="^shopToggle(\s+(.*))?$" enabled="y" ignore_case="y" regexp="y" group="LotJShopDB" sequence="100" />
+  <alias name="shopFindItems" script="printFilterItems" match="^shopfind(\s?(?P<filter>.*))?$" enabled="y" ignore_case="y" regexp="y" group="LotJShopDB" sequence="100" />
+  <alias name="shopDeleteItems" script="deleteFilterItems" match="^shopdelete(\s?(?P<filter>.*))?$" enabled="y" ignore_case="y" regexp="y" group="LotJShopDB" sequence="100" />
+  <!-- Equipment stat storing aliases -->
+  <alias name="examineItem" script="examineItem" match="^examineItem(\s?(?P<item>.*))?$" enabled="y" ignore_case="y" regexp="y" group="LotJShopDB" sequence="100" />
+  <!-- Worn equipment stat overlay aliases -->
+  <alias name="overlayToggle" script="toggleOverlay" match="^shopOverlay(\s+(.*))?$" enabled="y" ignore_case="y" regexp="y" group="LotJShopDB" sequence="100" />
+	<alias match="^shophelp(\s*(.*))?$" script="shopHelp"  enabled="y" regexp="y" ignore_case="y" group="LotJShopDB" sequence="100" />
+  <alias name="shopExamineAll" script="shopExamineAll" match="^shopexamineall$" enabled="y" ignore_case="y" regexp="y" group="LotJShopDB" sequence="100" />
+  <alias name="shopExamineToggle" script="shopExamineToggle" match="^shopexamineauto(\s+(.*))?$" enabled="y" ignore_case="y" regexp="y" group="LotJShopDB" sequence="100" />
+  <alias name="shopListItems" script="shopListItems" match="^shoplist(\s?(?P<filter>.*))?$" enabled="y" ignore_case="y" regexp="y" group="LotJShopDB" sequence="100" />
+  <alias name="shopRemoveItems" script="shopRemoveItems" match="^shopremove(\s?(?P<filter>.*))?$" enabled="y" ignore_case="y" regexp="y" group="LotJShopDB" sequence="100" />
+  </aliases>
+<!--   Script    --> 
+<script>
+<![CDATA[
+
+require "tprint"
+require "serialize"
+require "copytable"
+dofile(GetPluginInfo(GetPluginID(), 20) .. "lotj_colors.lua")
+dofile(GetPluginInfo(GetPluginID(), 20) .. "LotJMSDPHelper.lua")
+
+local AUTHOR = GetPluginInfo(GetPluginID(), 2) -- author info
+local VERSION = string.format("%1.2f", GetPluginInfo(GetPluginID(), 19)) -- version info
+
+shopDB = {}
+loadstring(GetVariable("shopDB") or "")()
+
+eqdb = {}
+loadstring(GetVariable("eqdb") or "")()
+
+lastShopList = {}         -- items from most recent list scan: {index, plainName}
+examineQueue = {}         -- queue of shop indices to examine
+examineQueueActive = false
+currentExamineEntry = nil  -- the queue entry currently being examined
+autoExamine = false       -- if true, automatically run shopexamineall after each list
+examineAfterList = false  -- set to true when shopexamineall triggers its own list
+
+local transactCreate = 0
+local transactUpdate = 0
+local transactDelete = 0
+local transactCaptured = 0
+
+local shopToggle = true
+local overlayToggle = true
+
+function toggleShopOff()
+  shopToggle = false
+  ColourNote(db_main_color,"","[LotJShopDB] shop scanning is now OFF")
+  EnableTriggerGroup("LotJShopGrab", false)
+  EnableTriggerGroup("LotJShopStart", false)
+end
+function toggleShopOn()
+  shopToggle = true
+  ColourNote(db_main_color,"","[LotJShopDB] shop scanning is now ON")
+  EnableTriggerGroup("LotJShopStart", true)
+end
+
+function toggleShop(name, line, args)
+  if (args[1]:find("on")) then
+    toggleShopOn()
+  elseif (args[1]:find("off")) then
+    toggleShopOff()
+  else
+    if (shopToggle) then
+      toggleShopOff()
+    else
+      toggleShopOn()
+    end
+  end
+end
+
+function shopExamineToggle(name, line, args)
+  local arg = (args[1] or ""):lower()
+  if arg:find("on") then
+    autoExamine = true
+  elseif arg:find("off") then
+    autoExamine = false
+  else
+    autoExamine = not autoExamine
+  end
+  ColourNote(db_main_color, "", "[LotJShopDB] auto-examine is now " .. (autoExamine and "ON" or "OFF"))
+  OnPluginSaveState()
+end
+
+function toggleOverlay(name, line, args)
+  if (args[1]:find("on")) then
+    toggleOverlayOn()
+  elseif (args[1]:find("off")) then
+    toggleOverlayOff()
+  else
+    if (overlayToggle) then
+      toggleOverlayOff()
+    else
+      toggleOverlayOn()
+    end
+  end
+end
+
+function toggleOverlayOff()
+  overlayToggle = false
+  ColourNote(db_main_color,"","[LotJShopDB] equipment overlays are now OFF")
+  EnableTriggerGroup("LotJWornOverlay", false)
+  EnableTriggerGroup("LotJOverlayStart", false)
+  EnableTriggerGroup("LotJShopOverlay", false)
+end
+function toggleOverlayOn()
+  overlayToggle = true
+  ColourNote(db_main_color,"","[LotJShopDB] equipment overlays are now ON")
+  EnableTriggerGroup("LotJOverlayStart", true)
+  EnableTriggerGroup("LotJShopOverlay", true)
+end
+
+local overlayTotals = {}
+
+function overlayStart(name, line, args)
+  if args[0]:find("using") then -- enable worn overlay
+    EnableTriggerGroup("LotJWornOverlay", true)
+    overlayTotals = {}
+  elseif (args[0]:find("carrying") or args[0]:find("contains")) then -- enable held overlay
+    EnableTriggerGroup("LotJHeldOverlay", true)
+  end
+end
+
+function overlayItem(name, line, args, styles)
+  local item = stripName(removeItemTags(args.item))
+  for i, v in ipairs(eqdb) do
+    if (string.match(nameToString(v.name), item) and v.stats) then
+      DeleteLines(1)
+      for a, b in pairs(styles) do
+        ColourTell (RGBColourToName(b.textcolour or 111111), RGBColourToName(b.backcolour or 0), b.text) 
+      end
+      local stats = printItemStats(v, true, false, false)
+      for k, v in pairs(stats) do
+        if overlayTotals[k] then -- stat already exists, add the value
+          if type(v)=="number" then
+            overlayTotals[k] = overlayTotals[k] + v
+          end
+        else
+          if type(v)=="table" then
+            overlayTotals[k] = table.deepcopy(v)
+          elseif type(v)=="string" then
+            overlayTotals[k] = v
+          elseif type(v)=="number" then
+            overlayTotals[k] = tonumber(v)
+          end
+        end
+      end
+      return
+    end
+  end
+end
+
+function wornOverlayStop(name, line, args)
+  if overlayTotals then -- we found some worn stats
+    local sortedTotals = {}
+    for k, v in pairs(overlayTotals) do
+      sortedTotals[#sortedTotals + 1] = {name = k, value = v}
+    end
+    table.sort(sortedTotals, function (k1, k2) return ((tonumber(k1.value) and k1.value) or 0) < ((tonumber(k2.value) and k2.value) or 0) end )
+    ColourTell(db_main_color,"","[",db_highlight_color,"","LotJShopDB",db_main_color,"","] Gear totals: ")
+    local num = 0
+    for k, v in pairs(sortedTotals) do 
+      num = num + 1
+      if num >= 6 then -- limit stats to 6 per output line
+        Tell("\n"..string.rep(' ', 26))
+        num = 0
+      end
+      ColourTell(db_highlight_color,"",((((tonumber(v.value) and v.value>0) and "+") or "")..v.value.." "),db_main_color,"",v.name..((k==#sortedTotals and "") or ", "))
+    end
+    Note()
+  end
+  EnableTriggerGroup("LotJWornOverlay", false)
+end
+
+function heldOverlayStop(name, line, args)
+  EnableTriggerGroup("LotJHeldOverlay", false)
+end
+
+function removeItemTags(item)
+  item = item:gsub("%(.+%)", '')
+  item = Trim(item)
+  return item
+end
+    
+local captureItem = {}
+local captureItemStats = {}
+
+function examineItem(name, line, args)
+  local list, stop = args.item:find("list")
+  if list then
+    Send("list"..args.item:sub(stop+1, #args.item).." examine")
+  else
+    Send("examine "..args.item)
+  end
+  EnableTriggerGroup("LotJShopExamineStart", true)
+end
+
+function examineStart(name, line, args, styles)
+  captureItem = {}
+  captureItemStats = {}
+  EnableTriggerGroup("LotJShopExamine", true)
+  EnableTriggerGroup("LotJShopExamineStart", false)
+
+  captureItem.name = args.item
+    captureItem.styledName = getStyledNameFromLine(line, args.item, styles)
+  beginTransaction()
+end
+
+function examineFoundStat(name, line, args) 
+  if captureItemStats[Trim(args.stat)] then -- stat already exists, add more to the value
+    captureItemStats[Trim(args.stat)] = captureItemStats[Trim(args.stat)] + tonumber(args.amount)
+  else
+    captureItemStats[Trim(args.stat)] = tonumber(args.amount) or args.amount
+  end
+end
+
+function examineFoundCyber(name, line, args)
+  captureItem.cyber = args.stat
+end
+
+function examineFoundWeight(name, line, args)
+  captureItem.weight = tonumber(args.weight)
+end
+
+function examineFoundWearloc(name, line, args)
+    local locs = utils.split(Trim(args.wearlocs), " ")
+    captureItem.wearlocs = copytable.deep(locs)
+end
+
+function examineFoundCharge(name, line, args)
+  if captureItemStats["charge"] then
+    captureItemStats["charge"] = captureItemState["charge"] + tonumber(args.amount)
+  else
+    captureItemStats["charge"] = tonumber(args.amount) or args.amount
+  end
+end
+
+function examineStop()
+    captureItem.stats = copytable.deep(captureItemStats)
+    EnableTriggerGroup("LotJShopExamine", false)
+    EnableTriggerGroup("LotJShopExamineStart", false)
+    storeStatsToDB(captureItem)
+    endTransaction()
+    --ColourNote(db_main_color,"","[LotJShopDB] scanned "..transactCaptured.." items. "..transactCreate.." creates. "..transactUpdate.." updates.")
+    -- Advance examine queue if active
+    if examineQueueActive then
+      markCurrentExamined()
+      examineQueueNext()
+    end
+end
+
+function examineQueueNext()
+  if #examineQueue == 0 then
+    examineQueueActive = false
+    ColourNote(db_main_color, "", "[LotJShopDB] shopexamineall complete.")
+    return
+  end
+  local next = table.remove(examineQueue, 1)
+  ColourNote(db_main_color, "", "[LotJShopDB] Examining " .. next.plainName .. " (" .. (#examineQueue) .. " remaining)...")
+  currentExamineEntry = next  -- track for marking examined after completion
+  EnableTriggerGroup("LotJShopExamineStart", true)
+  SendNoEcho("list #" .. next.index .. " examine")
+end
+
+function markCurrentExamined()
+  if not currentExamineEntry then return end
+  local stripped = stripName(currentExamineEntry.plainName)
+  for i, v in ipairs(eqdb) do
+    local vName = nameToString(v.name)
+    local vNameClean = vName:gsub("&#%x%x%x%x%x%x", ""):gsub("&%d%d?%d?", ""):gsub("&x%d%d?%d?", "")
+    if string.match(vNameClean, stripped) then
+      eqdb[i].examined = true
+    end
+  end
+  currentExamineEntry = nil
+end
+
+function shopExamineAll()
+  -- Fire list first; endShop will call doShopExamineAll when scan completes
+  ColourNote(db_main_color, "", "[LotJShopDB] Listing vendor...")
+  examineAfterList = true
+  SendNoEcho("list")
+end
+
+function doShopExamineAll()
+  if #lastShopList == 0 then
+    ColourNote(db_main_color, "", "[LotJShopDB] No items found from list scan.")
+    return
+  end
+
+  -- Build queue of items that don't already have stats
+  examineQueue = {}
+  local skipped = 0
+  for _, entry in ipairs(lastShopList) do
+    local alreadyHasStats = false
+    local stripped = stripName(entry.plainName)
+    for _, v in ipairs(eqdb) do
+      if string.match(nameToString(v.name), stripped) then
+        if (v.stats and hasStats(v)) or v.examined then
+          alreadyHasStats = true
+          break
+        end
+      end
+    end
+    if alreadyHasStats then
+      skipped = skipped + 1
+    else
+      examineQueue[#examineQueue + 1] = entry
+    end
+  end
+
+  if #examineQueue == 0 then
+    ColourNote(db_main_color, "", "[LotJShopDB] All items already have stats stored.")
+    return
+  end
+
+  ColourNote(db_main_color, "", "[LotJShopDB] Examining " .. #examineQueue .. " item" .. (#examineQueue ~= 1 and "s" or "") .. " (" .. skipped .. " skipped, stats already stored).")
+  examineQueueActive = true
+  examineQueueNext()
+end
+
+function storeStatsToDB(item)
+  local newItem = { name = item.styledName or item.name, weight = item.weight or 0, stats = copytable.deep(item.stats), cyber = item.cyber, wearlocs = copytable.deep(item.wearlocs), examined = true }
+  storeItemToDB(newItem)
+end
+
+function checkUpdated(existing, new)
+  if existing then return existing, nil end
+  if new then return new, 1 end
+  return nil, nil
+end
+
+function storeItemToDB(item)
+  transactCaptured = transactCaptured + 1
+  local strippedName = stripName(nameToString(item.name))
+  local found, duplicate = false, false
+  for i, v in ipairs(eqdb) do
+    if (string.match(nameToString(v.name),strippedName)) then -- found existing item that shares name after stripping
+      duplicate = (item.vnum and v.vnum and (item.vnum ~= v.vnum)) -- found a duplicate item with a different vnum, add it
+      found = true
+      local update = {}
+      eqdb[i].vnum, update.vnum = checkUpdated(v.vnum, item.vnum)
+      eqdb[i].planet, update.planet = checkUpdated(v.planet, item.planet)
+      eqdb[i].category, update.category = checkUpdated(v.category, item.category)
+      eqdb[i].room, update.room = checkUpdated(v.room, item.room)
+      eqdb[i].name, update.name = checkUpdated(v.name, item.name)
+      eqdb[i].stats, update.stats = checkUpdated(v.stats, item.stats)
+      eqdb[i].cyber, update.cyber = checkUpdated(v.cyber, item.cyber)
+      if item.examined then eqdb[i].examined = true end
+      -- Update price if same location and new price is lower
+      local sameVnum = item.vnum and v.vnum and (Trim(tostring(item.vnum)) == Trim(tostring(v.vnum)))
+      local sameLocation = sameVnum or ((Trim(v.planet or "") == Trim(item.planet or "")) and (Trim(v.room or "") == Trim(item.room or "")))
+      local newPrice = toPrice(item.price)
+      local oldPrice = toPrice(v.price)
+      if sameLocation and newPrice > 0 and (oldPrice == 0 or newPrice < oldPrice) then
+        eqdb[i].price = item.price
+        update.price = 1
+      else
+        eqdb[i].price, update.price = checkUpdated(v.price, item.price)
+      end
+      -- check to see if we actually changed anything
+      if update.vnum or update.planet or update.price or update.category or update.room or update.name or update.stats or update.cyber then
+        transactUpdate = transactUpdate + 1
+      --else -- didn't update anything, overlay stored stats
+      --  local stats = printItemStats(v, true, false, false)
+      end
+    end
+  end
+  -- didn't find a matching item in the database add it now
+  if not found or duplicate then
+    eqdb[#eqdb + 1] = copytable.deep(item)
+    transactCreate = transactCreate + 1  
+  end
+end
+
+function beginTransaction()
+  transactCreate = 0
+  transactUpdate = 0
+  transactDelete = 0
+  transactCaptured = 0
+end
+function endTransaction()
+  ColourNote(db_main_color,"","[LotJShopDB] scanned "..transactCaptured.." item"..((transactCaptured ~= 1 and "s") or "")..". "..transactCreate.." creates. "..transactUpdate.." updates.")
+end
+
+function beginShop(name, line, args)
+  lastShopList = {}  -- reset last shop list on new scan
+  EnableTriggerGroup('LotJShopGrab', true)
+  beginTransaction()
+end
+
+function stripName(name)
+  name = strip_colours(name) -- remove colors
+  name = name:gsub("%A", "%%A") -- escape non-word characters for pattern matching
+  return name
+end
+
+function nameToString(name)
+  local out = ""
+  if (type(name)=="table") then
+    for _, v in ipairs(name) do
+      out = out .. v.text
+    end
+  elseif type(name)=="number" then
+    out = out .. name
+  else
+    -- strip_colours doesn't handle numeric xterm (&097) or 24-bit hex (&#rrggbb) codes
+    local stripped = name:gsub("&#%x%x%x%x%x%x", ""):gsub("&%d%d?%d?", ""):gsub("&x%d%d?%d?", "")
+    out = strip_colours(stripped)
+  end
+  return out
+end
+
+function getStyledNameFromLine(line, name, styles)
+  local styleText = ""
+  for _, v in ipairs(styles) do
+    styleText = styleText .. v.text
+  end
+  local startIndex, endIndex = string.find(styleText, name, 1, true)
+  if not startIndex then return nil end
+  return StylesToColoursOneLine(styles, startIndex, endIndex)
+end
+
+-- Safely convert a price value (string or number, possibly with commas) to a number
+function toPrice(v)
+  if type(v) == "number" then return v end
+  local s = tostring(v):gsub(",", ""):gsub("%s", "")
+  return tonumber(s) or 0
+end
+
+function captureShopItem(name, line, args, styles)
+  local planet = getmsdp("PLANET") or "Unknown"
+  local room = getmsdp("ROOMNAME") or "Unknown"
+  local vnum = getmsdp("ROOMVNUM") or "Unknown"
+  local styledName = getStyledNameFromLine(args[0], args.item, styles)
+  local item = { name = styledName or args.item, price = toPrice(args.price), category = Trim(args.category), planet = planet, room = room, vnum = vnum }
+  -- track this item's index and plain name for shopexamineall
+  lastShopList[#lastShopList + 1] = { index = #lastShopList + 1, plainName = args.item }
+  storeItemToDB(item)
+end
+
+function endShop(name, line, args)
+  EnableTriggerGroup('LotJShopGrab', false)
+  endTransaction()
+  -- If shopexamineall is waiting for the list to finish, start the queue now
+  if examineAfterList then
+    examineAfterList = false
+    doShopExamineAll()
+  elseif autoExamine then
+    doShopExamineAll()
+  end
+end
+
+function printAllItems()
+  local items = {}
+  for _, v in ipairs(eqdb) do
+    if isValidShopItem(v) then items[#items+1] = v end
+  end
+  printGroupedResults(items, "all items")
+end
+
+function itemToString(item)
+  local itemString = ""
+  for k,v in pairs(item) do
+    if k == "name" then
+      itemString = itemString .. " " .. nameToString(v)
+    elseif (type(v)=="table") then
+      if k ~= "stats" and k ~= "wearlocs" then
+        for k, j in ipairs(v) do 
+          itemString = itemString .. j.text
+        end
+      end
+    elseif type(v) == "string" then
+      itemString = itemString .. " " .. v
+    elseif type(v) == "number" then
+      itemString = itemString .. " " .. v
+    end
+  end
+  return itemString
+end
+
+function isValidShopItem(item)
+  if not item.planet or item.planet == "" or item.planet:lower() == "unknown" then return false end
+  if not item.room or item.room == "" or item.room:lower() == "unknown" then return false end
+  if toPrice(item.price) == 0 then return false end
+  return true
+end
+
+function filterMatchesItem(item, filter)
+  local filter = stripName(filter:lower())
+  local itemString = itemToString(item):lower()
+  return string.match(itemString, filter)
+  -- return string.match(item.name:lower(), filter) or string.match(item.planet:lower(), filter) or string.match(item.category:lower(), filter) or string.match(item.room:lower(), filter)
+end
+
+-- Format a number with commas e.g. 79560 -> "79,560"
+function formatPrice(n)
+  local s = tostring(math.floor(n))
+  local result = ""
+  local len = #s
+  for i = 1, len do
+    if i > 1 and (len - i + 1) % 3 == 0 then
+      result = result .. ","
+    end
+    result = result .. s:sub(i, i)
+  end
+  return result
+end
+
+-- Print results grouped by planet then category
+function printGroupedResults(items, searchTerm)
+  local LINE_WIDTH = 70
+  local divider = string.rep("-", LINE_WIDTH)
+
+  -- Header
+  ColourNote(db_highlight_color, "", divider)
+  ColourTell(db_highlight_color, "", "  ")
+  ColourTell("white", "", searchTerm)
+  Note()
+  ColourNote(db_highlight_color, "", divider)
+
+  if #items == 0 then
+    ColourNote(db_main_color, "", "  None.")
+    ColourNote(db_highlight_color, "", divider)
+    return
+  end
+
+  -- Group items by planet then category
+  local planets = {}
+  local planetOrder = {}
+  for _, v in ipairs(items) do
+    local planet = v.planet or "Unknown"
+    local cat = v.category or "Unknown"
+    if not planets[planet] then
+      planets[planet] = {}
+      planetOrder[#planetOrder+1] = planet
+    end
+    if not planets[planet][cat] then
+      planets[planet][cat] = {}
+      planets[planet][cat .. "__order"] = true
+    end
+    planets[planet][cat][#planets[planet][cat]+1] = v
+  end
+  table.sort(planetOrder)
+
+  for _, planet in ipairs(planetOrder) do
+    -- Planet header
+    ColourNote("yellow", "", "  " .. planet:upper())
+
+    -- Collect and sort categories for this planet
+    local cats = {}
+    for k, _ in pairs(planets[planet]) do
+      if not k:find("__order") then
+        cats[#cats+1] = k
+      end
+    end
+    table.sort(cats)
+
+    for _, cat in ipairs(cats) do
+      -- Category header
+      ColourNote(db_highlight_color, "", "    " .. cat:sub(1,1):upper() .. cat:sub(2) .. ":")
+      for _, v in ipairs(planets[planet][cat]) do
+        -- Item name, indented
+        ColourTell(db_main_color, "", "      ")
+        printItemName(v)
+        Note()
+        -- Stats line if available
+        if overlayToggle and ((v.stats and hasStats(v)) or v.cyber or v.wearlocs) then
+          ColourTell(db_main_color, "", "      ")
+          printItemStats(v, false, true, true)
+          Note()
+        end
+        -- Room and price
+        local room = v.room or "Unknown"
+        local priceStr = formatPrice(toPrice(v.price))
+        local roomCol = "       > " .. room
+        local gap = LINE_WIDTH - #roomCol - #priceStr
+        if gap < 1 then gap = 1 end
+        ColourTell(db_main_color, "", roomCol .. string.rep(" ", gap))
+        ColourNote("yellow", "", priceStr)
+      end
+    end
+    ColourNote("", "", "")
+  end
+
+  ColourNote(db_highlight_color, "", divider)
+  ColourNote(db_main_color, "", "  ", db_highlight_color, "", #items, db_main_color, "", " item" .. (#items ~= 1 and "s" or "") .. " matched.")
+end
+
+function printFilterItems(name, line, args)
+  if (args.filter~="") then -- found an argument
+    local filter = utils.split(Trim(args.filter):lower(), ' ')
+    local items = {}
+    -- first gather items from main db that match first filter term
+    for k, j in ipairs(filter) do
+      if k == 1 then
+        for i, v in ipairs(eqdb) do
+          if isValidShopItem(v) and filterMatchesItem(v, j) then
+            items[#items+1] = v
+          end
+        end
+      else
+        local i = 0
+        while i < #items do
+          i = i + 1
+          local v = items[i]
+          if not filterMatchesItem(v, j) then
+            table.remove(items, i)
+            i = i - 1
+          end
+        end
+      end
+    end
+    printGroupedResults(items, table.concat(filter, " "))
+  else
+    printAllItems()
+  end
+end
+
+function findMaxFilterLengths(items)
+  local w1, m2, w2, w3, w4 = 0, 0, 0, 0, 0
+  -- find max widths
+  -- If these variables are not found the width defaults to 7 because
+  -- we will print "Unknown" if they don't exist
+  for i,v in ipairs(items) do
+    if (((v.planet and #v.planet) or 7) > w1) then
+      w1 = ((v.planet and #v.planet) or 7)
+    end
+    if (toPrice(v.price) > m2) then
+      m2 = toPrice(v.price)
+    end
+    if (((v.category and #v.category) or 7) > w3) then
+      w3 = ((v.category and #v.category) or 7)
+    end
+    if (((v.room and #v.room) or 7) > w4) then
+      w4 = ((v.room and #v.room) or 7)
+    end
+  end
+  local m = 1
+  while (m < m2) do
+    w2 = w2 + 1
+    m = m * 10
+  end
+    return w1+1, w2+1, w3+1, w4+1
+end
+
+
+db_main_color = "silver"
+db_highlight_color = "cyan"
+
+-- quick function to check if there are any stats in the item table
+function hasStats(item)
+  for k, v in pairs(item.stats) do
+    return true
+  end
+  return false
+end
+
+function printItemStats(item, abbrev, showWeight, showWearlocs)
+  local stats = {}
+  if (showWeight and item.weight) or (item.stats and hasStats(item)) or (showWearlocs and item.wearlocs) or item.cyber then
+    ColourTell(db_main_color,""," (")
+  end
+  if showWeight and item.weight then
+    ColourTell(db_main_color,"","Weight:",db_highlight_color,"",item.weight.." ")
+  end
+  if item.weight then
+    stats.weight = item.weight
+  end
+  if item.cyber then
+      ColourTell(db_highlight_color,"",item.cyber..((hasStats(item) and " ") or ""))
+      stats.cyber = item.cyber
+  end
+  if item.stats and hasStats(item) then
+    local out = {}
+    for stat, amt in pairs(item.stats) do 
+      stat = (stat:find("armor") and "armor") or stat
+      out[#out + 1] = {stat = stat, amt = amt}
+      if stats[stat] then
+        stats[stat] = stats[stat] + amt
+      else
+        stats[stat] = amt
+      end
+    end
+    for i, v in ipairs(out) do
+      -- don't abbreviate 'charge' stat because it becomes (cha) which can be mistaken with Charisma
+      ColourTell(db_highlight_color,"",((((tonumber(v.amt) and v.amt>0) and "+") or "")..v.amt.." "),db_main_color,"",(((abbrev and (v.stat ~= "charge")) and v.stat:sub(1,3)) or v.stat)..((i < #out and " ") or ""))
+    end
+  end
+  if showWearlocs and item.wearlocs then
+    ColourTell(db_main_color,""," Wear locs:",db_highlight_color,"",table.concat(item.wearlocs," "))
+  end
+  if (showWeight and item.weight) or (item.stats and hasStats(item)) or (showWearlocs and item.wearlocs) or item.cyber then
+    ColourTell(db_main_color,"",")")
+  end
+  -- returning the stats that we printed in order to calculate total worn stats
+  return stats
+end
+
+function renderColourString(s)
+  -- Parse a StylesToColoursOneLine & colour string and render it with ColourTell.
+  -- We cannot use ColoursToStyles because its cleanup gsubs strip valid colour codes.
+  s = s:gsub("&&", "\xFE")  -- protect literal & temporarily
+  if s:sub(1,1) ~= "&" then s = "&w" .. s end
+  for code, text in s:gmatch("&([xrgObpcwzRGYBPCW#%d][^&]*)") do
+    -- split code from text: numeric codes are 1-3 digits, letter codes are 1 char
+    local colourcode, rest
+    if code:match("^%d") then
+      -- numeric xterm code e.g. "097a bezel" -> colourcode="097", rest="a bezel"
+      colourcode, rest = code:match("^(%d%d?%d?)(.*)")
+    elseif code:match("^x") then
+      -- x-prefixed xterm code e.g. "x097a bezel" -> colourcode="x097", rest="a bezel"
+      colourcode, rest = code:match("^(x%d%d?%d?)(.*)")
+    elseif code:match("^#") then
+      -- 24-bit hex color e.g. "#rrggbbtext"
+      colourcode, rest = code:match("^(#%x%x%x%x%x%x)(.*)")
+    else
+      -- single letter code e.g. "CA s" -> colourcode="C", rest="A s"
+      colourcode = code:sub(1,1)
+      rest = code:sub(2)
+    end
+    if rest then
+      rest = rest:gsub("\xFE", "&")  -- restore literal &
+      local colour = colour_conversion[colourcode]
+      if colour then
+        -- named/xterm colour: use RGBColourToName
+        ColourTell(RGBColourToName(colour), "", rest)
+      elseif colourcode and colourcode:match("^#%x%x%x%x%x%x$") then
+        -- 24-bit hex colour &#rrggbb: StylesToColoursOneLine stores as &#rrggbb
+        -- The hex is in BGR order (Windows COLORREF) - convert to a colour name
+        local rr = tonumber(colourcode:sub(2,3), 16)
+        local gg = tonumber(colourcode:sub(4,5), 16)
+        local bb = tonumber(colourcode:sub(6,7), 16)
+        -- Windows COLORREF is 0x00BBGGRR
+        local colorref = bb * 65536 + gg * 256 + rr
+        ColourTell(RGBColourToName(colorref) or "white", "", rest)
+      else
+        -- fallback to white
+        ColourTell("white", "", rest)
+      end
+    end
+  end
+end
+
+function printItemName(item)
+  if (type(item.name) == "string") then
+    renderColourString(item.name)
+  elseif (type(item.name) == "table") then
+    for _, v in ipairs(item.name) do
+      ColourTell(RGBColourToName(v.textcolour or 0xC0C0C0), RGBColourToName(v.backcolour or 0), v.text)
+    end
+  end
+end
+
+function printItem(i, item, w1, w2, w3, w4)
+  local planetWidth = w1 or 15
+  local priceWidth = w2 or 7
+  local catWidth = w3 or 15
+  local roomWidth = w4 or 20
+  ColourTell(db_main_color,"","(",db_highlight_color,"",string.format("%3d", i),db_main_color,"",") ["
+  ,db_highlight_color,"",string.format("%-"..planetWidth.."s", item.planet or "Unknown"),db_main_color,"","] ["
+  ,db_main_color,"",string.format("%-"..roomWidth.."s", item.room or "Unknown"), db_main_color,"","] ["
+  ,"yellow","",string.format("%-"..priceWidth.."d", toPrice(item.price)),db_main_color,"","] ["
+  ,"lime","",string.format("%-"..catWidth.."s", item.category or "Unknown"),db_main_color,"","] [")
+  printItemName(item)
+  printItemStats(item, false, false, false)
+  Note()
+end
+
+function clearItems()
+    eqdb = {}
+    ColourNote(db_main_color,"","[",db_highlight_color,"","LotJShopDB",db_main_color,"","] database cleared.")
+    OnPluginSaveState()
+end
+
+-- pending removal state
+local pendingRemove = {}
+local pendingRemoveFilter = ""
+
+function shopListItems(name, line, args)
+  local filter = Trim(args.filter or "")
+  local items = {}
+  if filter == "" then
+    for _, v in ipairs(eqdb) do
+      if isValidShopItem(v) then items[#items+1] = v end
+    end
+  else
+    local terms = utils.split(filter:lower(), ' ')
+    for k, j in ipairs(terms) do
+      if k == 1 then
+        for _, v in ipairs(eqdb) do
+          if isValidShopItem(v) and filterMatchesItem(v, j) then items[#items+1] = v end
+        end
+      else
+        local i = 0
+        while i < #items do
+          i = i + 1
+          if not filterMatchesItem(items[i], filter) then
+            table.remove(items, i); i = i - 1
+          end
+        end
+      end
+    end
+  end
+
+  if #items == 0 then
+    ColourNote(db_main_color, "", "  No items matched.")
+    return
+  end
+
+  -- Sort by price ascending
+  table.sort(items, function(a, b) return toPrice(a.price) < toPrice(b.price) end)
+
+  local LINE_WIDTH = 52
+  local divider = string.rep("-", LINE_WIDTH)
+  ColourNote(db_highlight_color, "", divider)
+  ColourTell(db_highlight_color, "", "  ")
+  ColourTell("white", "", filter == "" and "all items" or filter)
+  Note()
+  ColourNote(db_highlight_color, "", divider)
+
+  -- Find the longest name and price for column alignment
+  local maxNameLen = 0
+  local maxPriceLen = 0
+  for _, v in ipairs(items) do
+    local n = #nameToString(v.name)
+    local p = #formatPrice(toPrice(v.price))
+    if n > maxNameLen then maxNameLen = n end
+    if p > maxPriceLen then maxPriceLen = p end
+  end
+  -- Cap name column so very long names don't push price off screen
+  local nameCol = math.min(maxNameLen, 60)
+
+  for _, v in ipairs(items) do
+    local priceStr = formatPrice(toPrice(v.price))
+    local nameLen = #nameToString(v.name)
+    ColourTell(db_main_color, "", "  ")
+    printItemName(v)
+    local gap = nameCol - nameLen + 2
+    if gap < 1 then gap = 1 end
+    ColourTell(db_main_color, "", string.rep(" ", gap))
+    -- right-align price within price column
+    local priceGap = maxPriceLen - #priceStr
+    ColourTell(db_main_color, "", string.rep(" ", priceGap))
+    ColourNote("yellow", "", priceStr)
+  end
+
+  ColourNote(db_highlight_color, "", divider)
+  ColourNote(db_main_color, "", "  ", db_highlight_color, "", #items, db_main_color, "", " item" .. (#items ~= 1 and "s" or "") .. " matched.")
+end
+
+function shopRemoveItems(name, line, args)
+  local filter = Trim(args.filter or "")
+
+  -- Handle confirm
+  if filter:lower() == "confirm" then
+    if #pendingRemove == 0 then
+      ColourNote(db_main_color, "", "  No pending removal. Use 'shopremove <term>' first.")
+      return
+    end
+    -- Delete by name match to avoid index shifting issues
+    local removed = 0
+    for _, pending in ipairs(pendingRemove) do
+      local pendingName = nameToString(pending.name)
+      for i = #eqdb, 1, -1 do
+        if nameToString(eqdb[i].name) == pendingName and toPrice(eqdb[i].price) == toPrice(pending.price) then
+          table.remove(eqdb, i)
+          removed = removed + 1
+          break
+        end
+      end
+    end
+    pendingRemove = {}
+    ColourNote(db_highlight_color, "", "  Removed " .. removed .. " item" .. (removed ~= 1 and "s" or "") .. " from database.")
+    OnPluginSaveState()
+    return
+  end
+
+  if filter == "" then
+    ColourNote(db_main_color, "", "  Usage: shopremove <term>  or  shopremove confirm")
+    return
+  end
+
+  -- Gather matching items
+  local items = {}
+  local terms = utils.split(filter:lower(), ' ')
+  for k, j in ipairs(terms) do
+    if k == 1 then
+      for _, v in ipairs(eqdb) do
+        if filterMatchesItem(v, j) then items[#items+1] = v end
+      end
+    else
+      local i = 0
+      while i < #items do
+        i = i + 1
+        if not filterMatchesItem(items[i], j) then
+          table.remove(items, i); i = i - 1
+        end
+      end
+    end
+  end
+
+  if #items == 0 then
+    ColourNote(db_main_color, "", "  No items matched '" .. filter .. "'.")
+    pendingRemove = {}
+    return
+  end
+
+  -- Show grouped results and prompt
+  printGroupedResults(items, filter)
+  pendingRemove = items
+  pendingRemoveFilter = filter
+  ColourNote("", "", "")
+  ColourTell(db_main_color, "", "  Type ")
+  ColourTell(db_highlight_color, "", "shopremove confirm")
+  ColourNote(db_main_color, "", " to remove these " .. #items .. " item" .. (#items ~= 1 and "s" or "") .. ".")
+end
+
+function deleteFilterItems(name, linem, args)
+  if (args.filter~="") then -- found an argument
+    local found = 0
+    local filter = Trim(args.filter)
+    if (tonumber(filter)) then
+      filter = tonumber(filter)
+    end
+    ColourNote(db_main_color,"","Deleting items in LotJShopDB matching ",db_highlight_color,"",filter,db_main_color,"",":")
+    if (tonumber(filter)) then
+      deleteItem(filter)
+      found = found + 1
+    else
+      for i, v in ipairs(eqdb) do
+        if (filterMatchesItem(v, filter)) then
+          deleteItem(i)
+          found = found + 1
+        end
+      end
+    end
+    if found then
+      ColourNote(db_main_color,"","  ".. found .. " items deleted.")
+    else
+      ColourNote(db_main_color,"","  None.")
+    end
+  else
+    clearItems()
+  end
+end
+
+function deleteItem(i)
+  assert(type(i)=="number")
+    if (i < 0 or i > #eqdb) then
+      ColourNote(db_highlight_color,"","Invalid attempt to delete LotJShopDB item at index ".. i)
+      return
+    end
+    if (type(eqdb[i].name == "table")) then
+      ColourTell(db_highlight_color,"","Deleted item ")
+      for i, v in ipairs(eqdb[i].name) do        
+        ColourTell(RGBColourToName(v.textcolour or 111111), RGBColourToName(v.backcolour or 000000), v.text)
+      end
+      ColourTell(db_highlight_color,"", " from database.\n")
+    else
+      ColourNote(db_highlight_color,"","Deleted item ".. eqdb[i].name .. " from database.")
+    end
+    table.remove(eqdb, i)
+end
+
+function OnPluginSaveState()
+  SetVariable("eqdb", ((eqdb and serialize.save("eqdb")) or ""))
+  SetVariable("shopToggle", tostring(shopToggle))
+  SetVariable("overlayToggle", tostring(overlayToggle))
+  SetVariable("autoExamine", tostring(autoExamine))
+end
+
+
+function OnPluginInstall()
+  loadstring(GetVariable("eqdb") or "")()
+  shopToggle = GetVariable("shopToggle") == "true"
+  EnableTriggerGroup("LotJShopStart", shopToggle)
+  overlayToggle = GetVariable("overlayToggle") == "true"
+  autoExamine = GetVariable("autoExamine") == "true"
+  EnableTriggerGroup("LotJOverlayStart", overlayToggle)
+  EnableTriggerGroup("LotJShopOverlay", overlayToggle)
+
+end
+
+-- define our help command structure
+    local commands = { 
+                { name = "shopToggle", desc = "Toggles automatic shop equipment scanning.",
+                        args = { { name="<none>" , desc = "Toggles the state of automatic shop equipment scanning." },
+                                 { name="<on/off>" , desc = "Indicates the desired state of automatic shop equipment scanning." }, }
+                },
+                { name = "shopOverlay", desc = "Toggles equipment stat overlays.",
+                        args = { { name="<none>" , desc = "Toggles the state of equipment stat overlays." },
+                                 { name="<on/off>" , desc = "Indicates the desired state of equipment stat overlays." }, },
+                },
+               { name = "shopFind", desc = "Searches the database for stored equipment, grouped by planet and category.",
+                        args = { { name = "<none>", desc = "Prints every item currently stored in the equipment database, grouped by planet and category." },
+                                 { name = "<searchTerm>", desc = "Searches the database for items matching the given search term and prints them grouped by planet and category.\nWill match the item description, planet, equipment type, or shop location."}, }
+                },
+               { name = "shopList", desc = "Compact search showing only item name and price, sorted by price.",
+                        args = { { name = "<none>", desc = "Lists every item in the database compactly with name and price." },
+                                 { name = "<searchTerm>", desc = "Lists items matching the search term, one per line with name and price."}, }
+                },
+               { name = "shopRemove", desc = "Removes items from the database with confirmation.",
+                        args = { { name = "<searchTerm>", desc = "Shows all items matching the search term and prompts for confirmation before removing them." },
+                                 { name = "confirm", desc = "Confirms and executes the most recently previewed shopRemove deletion."}, }
+                },
+               { name = "shopDelete", desc = "Deletes items from the equipment database immediately without confirmation.",
+                        args = { { name = "<none>", desc = "Clears the entire equipment database."},
+                                 { name = "<searchTerm>", desc = "Immediately deletes items matching the given search term.\nWill match the item index number, item description, planet, equipment type, or shop location."}, }
+                },
+               { name = "examineItem", desc = "Examines an item attempting to grab the item stats.",
+                        args = { { name = "list <item/#>", desc = "Examine an item currently for sale in a shop by keyword or index #." },
+                          { name = "<item>", desc = "Keyword of item to be examined for stats."}, }
+                },
+               { name = "shopExamineAll", desc = "Automatically lists the vendor then examines every item missing stats.",
+                        args = { { name = "<none>", desc = "Fires 'list' then examines each item without stored stats in sequence."}, }
+                },
+               { name = "shopExamineAuto", desc = "Toggles automatic stat capture after every list command.",
+                        args = { { name = "<none>", desc = "Toggles auto-examine on or off." },
+                                 { name = "<on/off>", desc = "Sets auto-examine to the specified state."}, }
+                },
+
+               { name = "shopHelp", desc = "Displays this help file.",
+                        args = { { name = "<command>", desc = "Displays more detailed information on the specified command."}, }
+                },
+                    }
+
+function shopHelp(name, line, args)
+  local found = false
+  if args[1] == "" then -- show general help
+    ColourNote("white","",GetPluginInfo(GetPluginID(), 1),"cyan",""," v"..VERSION,"white",""," by "..AUTHOR..". Enter '","red","","shophelp <command>","white","","' for more detailed information.")
+    for a, b in ipairs(commands) do -- commands
+      local command = b
+      ColourNote("red","",string.format("%-20s", command.name),"silver",""," : "..command.desc)
+    end
+    Note()
+  else -- entered something
+    ColourNote("white","",GetPluginInfo(GetPluginID(), 1),"cyan",""," v"..VERSION,"white",""," by "..AUTHOR..". Enter '","red","","shophelp","white","","' for more general information.")
+    for a, b in ipairs(commands) do -- scroll through commands
+      if (string.match(b.name:lower(), Trim(args[1]):lower())) then -- found our argument, using string match allows for partial matches
+        found = true
+        ColourNote("red","",b.name,"silver",""," : " .. b.desc)
+        ColourNote("silver","","Available arguments:")
+        if #b.args == 0 then -- no arguments
+          ColourNote("red","","   None.")
+        else -- arguments to print
+          for i, k in ipairs(b.args) do
+            ColourNote("red","",string.format("%20s", k.name),"silver",""," : " .. k.desc)
+          end -- end print arguments
+        end -- end no arguments
+        Note()
+      end -- end found command
+    end -- end scroll commands
+    if not found then
+      ColourNote("red","","Command '"..args[1].."' not found.")
+    end
+  end -- end no input
+end
+
+
+
+]]> 
+</script>
+</muclient>

@@ -1,0 +1,895 @@
+<?xml version="1.0" encoding="iso-8859-1" ?>
+<!DOCTYPE muclient>
+<muclient>
+<plugin
+   name="LotJPlayerDescs"
+   author="Tabain"
+   id="c8f4a2e1b3d5f6a7c9e0b1d2"
+   language="Lua"
+   purpose="Auto-capture and recall player look descriptions"
+   save_state="y"
+   requires="4.73"
+   version="1.0">
+<description trim="y">
+<![CDATA[
+LotJPlayerDescs v1.0
+
+Automatically captures the full description shown when you 'look' at a
+player (or 'l <target>' / 'look at <target>'), including colour, and
+stores it for later recall by name.
+
+Also passively watches for the short "<name> is in perfect health. <name>
+is <what>." pattern anywhere in the output stream (considers, glances,
+greets, etc), the same way LotJMemory's memcheck used to, so a name's
+short description and last-seen date stay fresh even without a direct
+look. This plugin fully replaces LotJMemory.xml.
+
+Commands:
+  pdesc                  - list all stored descriptions (short list)
+  pdesc full             - show every stored description in full
+  pdesc <name>           - search by name or description text and show matches
+  pdesc rename <old> <new> - rename a stored entry
+  pdesc remove <name>    - delete a stored entry
+  pdesc clear            - delete all stored entries
+  pdesc note             - list all entries that have a note
+  pdesc note <name>      - remove the note from an entry
+  pdesc note <name> <note text> - add/replace a note on an entry
+  pdesc toggle [on|off]  - turn auto-capture on/off (default: on)
+  pdesc debug [on|off]   - turn verbose capture tracing on/off (default: off)
+  pdesc help [command]   - show this help
+
+Data is stored per-character (via MSDP CHARACTERNAME), matching the
+pattern used by LotJShipDB.
+]]>
+</description>
+</plugin>
+<!--   Get our standard constants   -->
+<include name="constants.lua" />
+<!--   Triggers    -->
+<triggers>
+  <trigger name="descCapture" match="^(.*)$" regexp="y" enabled="n" keep_evaluating="y" group="DescCapture" script="onDescLine" sequence="100" />
+  <trigger name="descPassive" match="\A(?P&lt;who&gt;.+?) is (?P&lt;health&gt;.+?)\.\n(?P=who) is (?P&lt;what&gt;.+?)\.\Z" script="passiveCapture" regexp="y" enabled="y" keep_evaluating="y" lines_to_match="2" multi_line="y" group="LotJPlayerDescsPassive" sequence="100" />
+</triggers>
+<!--   Aliases    -->
+<aliases>
+  <alias name="pdesc" match="^pdesc(\s+(.*))?$" script="pdescCmd" enabled="y" regexp="y" ignore_case="y" group="LotJPlayerDescs" sequence="100" />
+</aliases>
+<!--   Script    -->
+<script>
+<![CDATA[
+
+require "serialize"
+dofile(GetPluginInfo(GetPluginID(), 20) .. "lotj_colors.lua")
+dofile(GetPluginInfo(GetPluginID(), 20) .. "LotJMSDPHelper.lua")
+
+local VERSION = string.format("%1.2f", GetPluginInfo(GetPluginID(), 19))
+
+-- ---------------------------------------------------------------------------
+-- Per-character storage, same pattern as LotJShipDB
+-- ---------------------------------------------------------------------------
+
+descmemory = {}
+local currentChar = ""
+
+local function descKey()
+  local c = getmsdp("CHARACTERNAME") or ""
+  if c ~= "" then currentChar = c end
+  if currentChar ~= "" then
+    return "descmemory_" .. currentChar:lower()
+  end
+  return "descmemory"
+end
+
+local function loadDescDB()
+  local key = descKey()
+  local raw = GetVariable(key)
+  if raw and raw ~= "" then
+    local fn = loadstring(raw)
+    if fn then fn() end
+  end
+end
+
+local function saveDescDB()
+  SetVariable(descKey(), serialize.save("descmemory"))
+end
+
+loadDescDB()
+
+-- ---------------------------------------------------------------------------
+-- Capture state
+-- ---------------------------------------------------------------------------
+
+local autoCaptureEnabled = true
+local debugMode = false
+
+local function dbg(msg)
+  if debugMode then
+    ColourNote("orange", "", "[PlayerDescs debug] " .. msg)
+  end
+end
+
+local capturing = false
+local captureGen = 0
+local capturePhase = "desc"    -- "desc" or "post"
+local captureBuf = {}          -- lines of the description body: {plain=, coloured=}
+local captureWho = nil         -- raw subject phrase from the health line
+local captureHealth = nil
+local captureOneliner = nil    -- {plain=, coloured=}
+local captureRoomline = nil    -- {plain=, coloured=}
+local captureWorn = {}         -- {slot=, plain=, coloured=}
+local capturePostCount = 0
+local pendingCandidate = nil   -- unconfirmed "<who> is <phrase>." line awaiting the next line to confirm it
+
+local NON_PLAYER_TARGETS = {
+  n=1, s=1, e=1, w=1, ne=1, nw=1, se=1, sw=1, u=1, d=1,
+  north=1, south=1, east=1, west=1,
+  northeast=1, northwest=1, southeast=1, southwest=1,
+  up=1, down=1, ["in"]=1, out=1, exits=1,
+}
+
+local TERMINATOR_SUBSTRINGS = {
+  "can't see what they are carrying",
+  "can't see what they're carrying",
+  "too far away to see what they",
+  "does not appear to be carrying anything",
+}
+
+-- Safety caps only. They exist to bail out of a capture that turned out
+-- not to be a player look at all (e.g. you looked at an object). They are
+-- deliberately generous so a long description or a heavily-equipped
+-- character's wear list never gets cut off before it's actually done.
+local MAX_DESC_LINES = 80   -- lines allowed before the health/oneliner anchor
+local MAX_POST_LINES = 80   -- lines allowed after the anchor (roomline + wear list)
+
+-- ---------------------------------------------------------------------------
+-- Helpers
+-- ---------------------------------------------------------------------------
+
+local function escapePattern(s)
+  return (s:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%1"))
+end
+
+local function isTerminatorLine(line)
+  for _, s in ipairs(TERMINATOR_SUBSTRINGS) do
+    if line:find(s, 1, true) then return true end
+  end
+  if line:match("^.- is carrying:%s*$") then return true end
+  if line:match("^[Yy]ou are carrying:%s*$") then return true end
+  return false
+end
+
+local function trimBufferEdges()
+  while #captureBuf > 0 and Trim(captureBuf[1].plain) == "" do
+    table.remove(captureBuf, 1)
+  end
+  while #captureBuf > 0 and Trim(captureBuf[#captureBuf].plain) == "" do
+    table.remove(captureBuf)
+  end
+end
+
+local function hr()
+  ColourNote("gray", "", string.rep("-", 70))
+end
+
+-- ---------------------------------------------------------------------------
+-- Colour replay. This is copied from LotJShopDB's own renderColourString,
+-- since it lives only in that plugin's script, not in the shared
+-- lotj_colors.lua library. Parses a StylesToColoursOneLine string and
+-- replays it with ColourTell. Cannot use ColoursToStyles here since its
+-- cleanup gsubs strip valid colour codes.
+-- ---------------------------------------------------------------------------
+
+function renderColourString(s)
+  s = s:gsub("&&", "\xFE")  -- protect literal & temporarily
+  if s:sub(1,1) ~= "&" then s = "&w" .. s end
+  for code, text in s:gmatch("&([xrgObpcwzRGYBPCW#%d][^&]*)") do
+    local colourcode, rest
+    if code:match("^%d") then
+      colourcode, rest = code:match("^(%d%d?%d?)(.*)")
+    elseif code:match("^x") then
+      colourcode, rest = code:match("^(x%d%d?%d?)(.*)")
+    elseif code:match("^#") then
+      colourcode, rest = code:match("^(#%x%x%x%x%x%x)(.*)")
+    else
+      colourcode = code:sub(1,1)
+      rest = code:sub(2)
+    end
+    if rest then
+      rest = rest:gsub("\xFE", "&")  -- restore literal &
+      local colour = colour_conversion[colourcode]
+      if colour then
+        ColourTell(RGBColourToName(colour), "", rest)
+      elseif colourcode and colourcode:match("^#%x%x%x%x%x%x$") then
+        local rr = tonumber(colourcode:sub(2,3), 16)
+        local gg = tonumber(colourcode:sub(4,5), 16)
+        local bb = tonumber(colourcode:sub(6,7), 16)
+        local colorref = bb * 65536 + gg * 256 + rr
+        ColourTell(RGBColourToName(colorref) or "white", "", rest)
+      else
+        ColourTell("white", "", rest)
+      end
+    end
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Capture lifecycle
+-- ---------------------------------------------------------------------------
+
+local function abortCapture()
+  dbg("aborting capture (phase was " .. capturePhase .. ", " .. #captureBuf .. " buffered lines)")
+  capturing = false
+  capturePhase = "desc"
+  pendingCandidate = nil
+  EnableTriggerGroup("DescCapture", false)
+end
+
+local function startCapture()
+  captureGen = captureGen + 1
+  capturing = true
+  capturePhase = "desc"
+  captureBuf = {}
+  captureWho = nil
+  captureHealth = nil
+  captureOneliner = nil
+  captureRoomline = nil
+  captureWorn = {}
+  capturePostCount = 0
+  pendingCandidate = nil
+  EnableTriggerGroup("DescCapture", true)
+  dbg("capture started, gen=" .. captureGen .. ", DescCapture trigger group enabled")
+  DoAfterSpecial(4, 'descCaptureTimeout(' .. captureGen .. ')', sendto.script)
+end
+
+local function finalizeCapture()
+  dbg("finalizing capture: who='" .. tostring(captureWho) .. "', descLines=" .. #captureBuf ..
+      ", worn=" .. #captureWorn .. ", oneliner=" .. tostring(captureOneliner and captureOneliner.plain) ..
+      ", roomline=" .. tostring(captureRoomline and captureRoomline.plain))
+
+  capturing = false
+  capturePhase = "desc"
+  EnableTriggerGroup("DescCapture", false)
+
+  if not captureWho then
+    dbg("finalize aborted: no captureWho was ever set (anchor never found)")
+    return
+  end
+
+  trimBufferEdges()
+  if #captureBuf == 0 then
+    dbg("finalize aborted: description buffer was empty after trimming")
+    return
+  end
+
+  local plainDisplay = strip_colours(captureWho)
+
+  if plainDisplay:find(" ", 1, true) then
+    -- generic/ungreeted subject, e.g. "A Human female" or "A being in
+    -- composite battle armor" - not a real name, so skip saving. Storing
+    -- this would collide with every other unidentified target sharing the
+    -- same descriptor and silently overwrite unrelated entries.
+    ColourNote("gray", "", "[PlayerDescs] " .. plainDisplay .. " is not yet identified (dub/greet them to save their description).")
+    return
+  end
+
+  local key = plainDisplay:lower()
+
+  local descPlainLines, descColouredLines = {}, {}
+  for _, v in ipairs(captureBuf) do
+    table.insert(descPlainLines, v.plain)
+    table.insert(descColouredLines, v.coloured)
+  end
+
+  local worn = {}
+  for _, v in ipairs(captureWorn) do
+    table.insert(worn, { slot = v.slot, plain = v.plain, coloured = v.coloured })
+  end
+
+  local existing = descmemory[key]
+  local preservedNote = existing and existing.note or nil
+
+  descmemory[key] = {
+    display = plainDisplay,
+    health = captureHealth,
+    description_plain = table.concat(descPlainLines, "\n"),
+    description_coloured = descColouredLines,
+    oneliner_plain = captureOneliner and captureOneliner.plain or nil,
+    oneliner_coloured = captureOneliner and captureOneliner.coloured or nil,
+    roomline_plain = captureRoomline and captureRoomline.plain or nil,
+    roomline_coloured = captureRoomline and captureRoomline.coloured or nil,
+    worn = worn,
+    note = preservedNote,
+    when = os.time(),
+  }
+
+  saveDescDB()
+  ColourNote("lime", "", "[PlayerDescs] Saved description for " .. plainDisplay .. ".")
+end
+
+local function endCurrentCapture(reason)
+  if capturePhase == "post" then
+    -- we already found the anchor line and gathered real data (this
+    -- happens for looks with no terminator line at all, e.g. looking
+    -- at yourself, where the wearing list is just the last thing
+    -- printed) -- save what we have instead of throwing it away.
+    dbg("ending capture (" .. reason .. "): had an anchor, salvaging via finalize")
+    finalizeCapture()
+  else
+    -- never found an anchor at all -- this wasn't a player look.
+    dbg("ending capture (" .. reason .. "): no anchor found, discarding")
+    abortCapture()
+  end
+end
+
+function descCaptureTimeout(gen)
+  dbg("timeout fired for gen=" .. gen .. " (current gen=" .. captureGen .. ", capturing=" .. tostring(capturing) .. ", phase=" .. capturePhase .. ")")
+  if capturing and gen == captureGen then
+    endCurrentCapture("4s timeout")
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Passive short-form capture, replaces LotJMemory's chartochar trigger.
+-- Fires on "<who> is <health>.\n<who> is <what>." wherever it appears in
+-- the output stream (considers, glances, greets, etc), not just from an
+-- explicit look. Creates a lightweight entry if none exists yet, or just
+-- refreshes health/oneliner/timestamp on an existing (possibly richer)
+-- entry without touching its full description, worn list, or note.
+-- ---------------------------------------------------------------------------
+
+function passiveCapture(name, line, args)
+  local who = args.who
+  local health = args.health
+  local what = args.what
+
+  dbg("passiveCapture fired: who='" .. tostring(who) .. "' health='" .. tostring(health) .. "' what='" .. tostring(what) .. "'")
+
+  if not who or who:find(" ", 1, true) then
+    -- generic/ungreeted subject, same exclusion rule as the full capture
+    return
+  end
+
+  local key = who:lower()
+  local entry = descmemory[key]
+
+  if entry then
+    entry.health = health
+    entry.oneliner_plain = what
+    entry.when = os.time()
+  else
+    descmemory[key] = {
+      display = who,
+      health = health,
+      description_plain = nil,
+      description_coloured = {},
+      oneliner_plain = what,
+      oneliner_coloured = nil,
+      roomline_plain = nil,
+      roomline_coloured = nil,
+      worn = {},
+      note = nil,
+      when = os.time(),
+    }
+  end
+
+  saveDescDB()
+end
+
+-- ---------------------------------------------------------------------------
+-- Outgoing command detection
+-- ---------------------------------------------------------------------------
+
+function OnPluginSent(sText)
+  if not autoCaptureEnabled then
+    return
+  end
+
+  local target = sText:match("^%s*l%s+(%S.*)$")
+  if not target then
+    target = sText:match("^%s*look%s+(%S.*)$")
+  end
+  if not target then
+    return
+  end
+
+  target = Trim(target)
+  target = target:gsub("^at%s+", "")
+  if target == "" then
+    return
+  end
+
+  local key = target:lower()
+  if NON_PLAYER_TARGETS[key] then
+    return
+  end
+  if key:match("^in%s") then
+    return
+  end
+
+  if capturing then
+    dbg("new look command '" .. target .. "' arrived mid-capture (phase=" .. capturePhase .. ") - preempting")
+    endCurrentCapture("preempted by new look")
+  end
+
+  dbg("look command detected, target='" .. target .. "' -> starting capture")
+  startCapture()
+end
+
+-- ---------------------------------------------------------------------------
+-- Incoming line handling (catch-all trigger, only active while capturing)
+-- ---------------------------------------------------------------------------
+
+function onDescLine(name, line, args, styles)
+  if not capturing then
+    return
+  end
+
+  dbg("onDescLine phase=" .. capturePhase .. " line='" .. line .. "'")
+
+  local coloured = StylesToColoursOneLine(styles)
+
+  if capturePhase == "desc" then
+    if pendingCandidate then
+      -- does this line confirm the held candidate, i.e. is it
+      -- "<same who> is <something>." repeating the exact same prefix?
+      local what = line:match("^" .. escapePattern(pendingCandidate.who) .. " is (.+)%.$")
+      if what then
+        dbg("anchor confirmed: who='" .. pendingCandidate.who .. "' health='" .. pendingCandidate.health .. "' oneliner='" .. what .. "'")
+        captureWho = pendingCandidate.who
+        captureHealth = pendingCandidate.health
+        captureOneliner = { plain = what, coloured = coloured }
+        pendingCandidate = nil
+        capturePhase = "post"
+        capturePostCount = 0
+        return
+      end
+
+      -- false alarm: the held line was just ordinary description text,
+      -- not a health anchor. Put it back in the buffer in order and
+      -- fall through to evaluate the current line fresh.
+      dbg("candidate '" .. pendingCandidate.who .. "' was a false alarm, flushing back to buffer")
+      table.insert(captureBuf, pendingCandidate.raw)
+      pendingCandidate = nil
+    end
+
+    -- does this line itself look like the start of a "<who> is <phrase>."
+    -- anchor? We don't know the game's health phrase vocabulary, so we
+    -- hold it as a candidate and only trust it once the next line repeats
+    -- the exact same "<who> is " prefix.
+    local who, health = line:match("^(.-) is (.+)%.$")
+    if who and who ~= "" then
+      dbg("holding candidate: who='" .. who .. "' phrase='" .. health .. "'")
+      pendingCandidate = { who = who, health = health, raw = { plain = line, coloured = coloured } }
+      if #captureBuf > MAX_DESC_LINES then
+        dbg("MAX_DESC_LINES exceeded, aborting")
+        abortCapture() -- not a player look, bail out quietly
+      end
+      return
+    end
+
+    table.insert(captureBuf, { plain = line, coloured = coloured })
+    if #captureBuf > MAX_DESC_LINES then
+      dbg("MAX_DESC_LINES exceeded, aborting")
+      abortCapture() -- not a player look, bail out quietly
+    end
+    return
+  end
+
+  if capturePhase == "post" then
+    capturePostCount = capturePostCount + 1
+
+    if isTerminatorLine(line) then
+      dbg("terminator line matched: '" .. line .. "'")
+      finalizeCapture()
+      return
+    end
+
+    if capturePostCount > MAX_POST_LINES then
+      dbg("MAX_POST_LINES exceeded, finalizing")
+      finalizeCapture()
+      return
+    end
+
+    if not captureRoomline and line:find("standing here%.?$") then
+      dbg("roomline captured: '" .. line .. "'")
+      captureRoomline = { plain = line, coloured = coloured }
+      return
+    end
+
+    local slot, itemtext = line:match("^%s*<(.-)>%s+(.*)$")
+    if slot then
+      dbg("worn item captured: slot='" .. slot .. "' item='" .. itemtext .. "'")
+      table.insert(captureWorn, { slot = slot, plain = itemtext, coloured = coloured })
+      return
+    end
+
+    if line:match("^.- is wearing:%s*$") then
+      return -- header line, nothing to store
+    end
+
+    -- unrecognized line while in "post" phase: ignored, counted toward the
+    -- capturePostCount safety cap above
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Rendering
+-- ---------------------------------------------------------------------------
+
+local function renderDescEntry(entry)
+  hr()
+  ColourNote("yellow", "", "  " .. entry.display .. "  (seen " .. os.date("%x %X", entry.when) .. ")")
+  hr()
+
+  if entry.description_coloured and #entry.description_coloured > 0 then
+    for _, cline in ipairs(entry.description_coloured) do
+      renderColourString(cline)
+      Note("")
+    end
+  elseif entry.description_plain and entry.description_plain ~= "" then
+    ColourNote("silver", "", entry.description_plain)
+  else
+    ColourNote("darkgray", "", "  (no full description captured yet - seen only in passing)")
+  end
+
+  if entry.health then
+    ColourNote("silver", "", entry.display .. " is " .. entry.health .. ".")
+  end
+
+  if entry.oneliner_coloured then
+    renderColourString(entry.oneliner_coloured)
+    Note("")
+  elseif entry.oneliner_plain then
+    ColourNote("silver", "", entry.display .. " is " .. entry.oneliner_plain .. ".")
+  end
+
+  if entry.roomline_coloured then
+    renderColourString(entry.roomline_coloured)
+    Note("")
+  elseif entry.roomline_plain then
+    ColourNote("silver", "", entry.roomline_plain)
+  end
+
+  if entry.worn and #entry.worn > 0 then
+    ColourNote("silver", "", entry.display .. " was wearing:")
+    for _, w in ipairs(entry.worn) do
+      renderColourString(w.coloured)
+      Note("")
+    end
+  end
+
+  if entry.note then
+    ColourNote("cyan", "", "  Note: " .. entry.note)
+  end
+
+  hr()
+end
+
+-- ---------------------------------------------------------------------------
+-- Commands
+-- ---------------------------------------------------------------------------
+
+local SUBCOMMANDS = {
+  rename = 1, remove = 1, clear = 1, note = 1, toggle = 1, help = 1, full = 1, debug = 1,
+}
+
+function pdescCmd(name, line, args)
+  local rest = Trim(args[2] or "")
+
+  if rest == "" then
+    pdescList()
+    return
+  end
+
+  local firstWord, remainder = rest:match("^(%S+)%s*(.*)$")
+  remainder = Trim(remainder or "")
+  local sub = (firstWord or ""):lower()
+
+  if SUBCOMMANDS[sub] then
+    if sub == "rename" then
+      pdescRename(remainder)
+    elseif sub == "remove" then
+      pdescRemove(remainder)
+    elseif sub == "clear" then
+      pdescClear()
+    elseif sub == "note" then
+      pdescNote(remainder)
+    elseif sub == "toggle" then
+      pdescToggle(remainder)
+    elseif sub == "help" then
+      pdescHelp(remainder)
+    elseif sub == "full" then
+      pdescFull()
+    elseif sub == "debug" then
+      pdescDebug(remainder)
+    end
+  else
+    pdescSearch(rest)
+  end
+end
+
+function pdescDebug(rest)
+  local arg = Trim(rest):lower()
+  if arg == "on" then
+    debugMode = true
+  elseif arg == "off" then
+    debugMode = false
+  else
+    debugMode = not debugMode
+  end
+  ColourNote("orange", "", "[PlayerDescs] debug tracing is now " .. ((debugMode and "ON") or "OFF") .. ".")
+end
+
+function pdescList()
+  local i = 0
+  ColourNote("silver", "", "Stored player descriptions:")
+  for k, v in pairs(descmemory) do
+    i = i + 1
+    local daysago = string.format("%1.0f", os.difftime(os.time(), v.when) / 86400)
+    ColourTell("gray", "", string.format("%-20s ", v.display), "cyan", "", string.format("%-3d ", daysago))
+    if math.fmod(i, 3) == 0 then Note("") end
+  end
+  if math.fmod(i, 3) ~= 0 then Note("") end
+  ColourNote("silver", "", "You have " .. i .. " stored player description" .. ((i == 1 and "") or "s") .. ".")
+  Note("")
+end
+
+function pdescFull()
+  local i = 0
+  ColourNote("silver", "", "Full player description memory:")
+  for k, v in pairs(descmemory) do
+    i = i + 1
+    renderDescEntry(v)
+  end
+  ColourNote("silver", "", "You have " .. i .. " stored player description" .. ((i == 1 and "") or "s") .. ".")
+  Note("")
+end
+
+function pdescSearch(keyword)
+  local found = false
+  local lowkeyword = keyword:lower()
+  for k, v in pairs(descmemory) do
+    if string.find(k, lowkeyword, 1, true) or
+       (v.description_plain and string.find(v.description_plain:lower(), lowkeyword, 1, true)) then
+      renderDescEntry(v)
+      found = true
+    end
+  end
+  if not found then
+    ColourNote("red", "", "No stored description matching '" .. keyword .. "'.")
+  end
+  Note("")
+end
+
+function pdescRename(rest)
+  local a1, a2 = rest:match("^(%S+)%s+(.+)$")
+  a1 = Trim(a1 or "")
+  a2 = Trim(a2 or "")
+  if a1 == "" or a2 == "" then
+    ColourNote("red", "", "Usage: pdesc rename <name> <newname>")
+    return
+  end
+
+  local key = a1:lower()
+  local entry = descmemory[key]
+  if not entry then
+    ColourNote("red", "", a1 .. " not found in stored descriptions.")
+    return
+  end
+
+  entry.display = a2
+  descmemory[a2:lower()] = entry
+  descmemory[key] = nil
+  saveDescDB()
+  ColourNote("lime", "", a1 .. " renamed to " .. a2 .. ".")
+end
+
+function pdescRemove(rest)
+  local keyword = Trim(rest)
+  if keyword == "" then
+    ColourNote("red", "", "Usage: pdesc remove <name>")
+    return
+  end
+
+  local key = keyword:lower()
+  if descmemory[key] then
+    ColourNote("lime", "", descmemory[key].display .. " removed from stored descriptions.")
+    descmemory[key] = nil
+    saveDescDB()
+    return
+  end
+
+  for k, v in pairs(descmemory) do
+    if string.find(k, key, 1, true) then
+      ColourNote("lime", "", v.display .. " removed from stored descriptions.")
+      descmemory[k] = nil
+      saveDescDB()
+      return
+    end
+  end
+
+  ColourNote("red", "", keyword .. " not found in stored descriptions.")
+end
+
+function pdescNote(rest)
+  if rest == "" then
+    ColourNote("silver", "", "Player descriptions with notes:")
+    local i = 0
+    for k, v in pairs(descmemory) do
+      if v.note then
+        i = i + 1
+        ColourTell("gray", "", string.format("%-20s ", v.display), "yellow", "", "-> ", "cyan", "", v.note)
+        Note("")
+      end
+    end
+    if i == 0 then
+      ColourNote("silver", "", "No stored descriptions have notes.")
+    end
+    return
+  end
+
+  local parts = utils.split(rest, " ")
+  local keyword = table.remove(parts, 1)
+  local note = table.concat(parts, " ")
+
+  local key = keyword:lower()
+  local entry = descmemory[key]
+  if not entry then
+    for k, v in pairs(descmemory) do
+      if string.find(k, key, 1, true) then
+        entry = v
+        break
+      end
+    end
+  end
+
+  if not entry then
+    ColourNote("red", "", keyword .. " not found in stored descriptions.")
+    return
+  end
+
+  if note == "" then
+    if entry.note then
+      ColourNote("lime", "", "Removed note from " .. entry.display .. ".")
+      entry.note = nil
+    else
+      ColourNote("yellow", "", entry.display .. " has no note to remove.")
+    end
+  else
+    entry.note = note
+    ColourNote("lime", "", "Added note to " .. entry.display .. ": " .. note)
+  end
+
+  saveDescDB()
+end
+
+function pdescClear()
+  descmemory = {}
+  saveDescDB()
+  ColourNote("lime", "", "Stored player description memory cleared.")
+end
+
+function pdescToggle(rest)
+  local arg = Trim(rest):lower()
+  if arg == "on" then
+    autoCaptureEnabled = true
+  elseif arg == "off" then
+    autoCaptureEnabled = false
+  else
+    autoCaptureEnabled = not autoCaptureEnabled
+  end
+  ColourNote("yellow", "", "[PlayerDescs] auto-capture is now " .. ((autoCaptureEnabled and "ON") or "OFF") .. ".")
+end
+
+-- define our help command structure
+local commands = {
+  { name = "pdesc", desc = "Displays all of your saved player descriptions.",
+    args = { { name = "<none>", desc = "Lists all saved names and how many days ago they were seen." },
+             { name = "full", desc = "Shows every stored description in full detail." },
+             { name = "<name>", desc = "Searches names and description text for the given keyword and shows matches in full." }, }
+  },
+  { name = "pdesc rename", desc = "Renames a stored player description.",
+    args = { { name = "<name> <newname>", desc = "Keeps the description and last-seen date, but gives it a new name." }, }
+  },
+  { name = "pdesc remove", desc = "Removes a description from memory.",
+    args = { { name = "<name>", desc = "Removes the specified name's description from memory." }, }
+  },
+  { name = "pdesc clear", desc = "Deletes your entire player description memory.",
+    args = { }
+  },
+  { name = "pdesc note", desc = "Adds, replaces, or removes a note on a stored description.",
+    args = { { name = "<none>", desc = "Lists every stored description that has a note." },
+             { name = "<name>", desc = "Removes the existing note from the matching entry." },
+             { name = "<name> <note text>", desc = "Adds or replaces the note on the matching entry." }, }
+  },
+  { name = "pdesc toggle", desc = "Turns auto-capture on or off. Defaults to on.",
+    args = { { name = "<none>", desc = "Flips auto-capture on/off." },
+             { name = "on", desc = "Turns auto-capture on." },
+             { name = "off", desc = "Turns auto-capture off." }, }
+  },
+  { name = "pdesc debug", desc = "Turns verbose capture tracing on or off. Defaults to off.",
+    args = { { name = "<none>", desc = "Flips debug tracing on/off." },
+             { name = "on", desc = "Turns debug tracing on." },
+             { name = "off", desc = "Turns debug tracing off." }, }
+  },
+  { name = "pdesc help", desc = "Displays this help file.",
+    args = { { name = "<command>", desc = "Displays more detailed help information on the given command." }, }
+  },
+}
+
+function pdescHelp(rest)
+  local a = Trim(rest)
+  local W = 28
+  local function cmd(command, desc)
+    local pad = string.rep(" ", math.max(1, W - #command))
+    ColourNote("cyan", "", "  " .. command .. pad, "white", "", desc)
+  end
+
+  if a == "" then
+    hr()
+    ColourNote("yellow", "", "  LotJPlayerDescs v" .. VERSION .. " -- Help")
+    hr()
+    cmd("pdesc",                     "List all stored descriptions")
+    cmd("pdesc <name>",              "Search by name or description text")
+    cmd("pdesc full",                "Show every stored description in full")
+    cmd("pdesc rename <old> <new>",  "Rename a stored entry")
+    cmd("pdesc remove <name>",       "Delete a stored entry")
+    cmd("pdesc clear",               "Wipe the entire description memory")
+    cmd("pdesc note",                "List entries that have a note")
+    cmd("pdesc note <name>",         "Remove the note from an entry")
+    cmd("pdesc note <name> <text>",  "Add or replace a note on an entry")
+    cmd("pdesc toggle [on|off]",     "Turn auto-capture on/off (default: on)")
+    cmd("pdesc debug [on|off]",      "Turn verbose capture tracing on/off (default: off)")
+    cmd("pdesc help <command>",      "Show detailed help for a command")
+    hr()
+    ColourNote("gray", "", "  Looking at a player auto-captures their full description.")
+    ColourNote("gray", "", "  Considers, glances, and greets refresh the short version too.")
+    ColourNote("gray", "", "  Ungreeted targets (e.g. 'A Human female') are not saved.")
+    hr()
+  else
+    local found = false
+    hr()
+    ColourNote("yellow", "", "  LotJPlayerDescs v" .. VERSION .. " -- '" .. a .. "'")
+    hr()
+    for _, b in ipairs(commands) do
+      if string.lower(b.name) == string.lower(a) or string.lower(b.name) == "pdesc " .. string.lower(a) then
+        found = true
+        ColourNote("cyan", "", "  " .. b.name, "white", "", "  " .. b.desc)
+        if #b.args > 0 then
+          Note("")
+          ColourNote("gray", "", "  Arguments:")
+          for _, k in ipairs(b.args) do
+            ColourNote("cyan", "", string.format("%24s", k.name), "white", "", "  " .. k.desc)
+          end
+        end
+      end
+    end
+    if not found then
+      ColourNote("red", "", "  Command '" .. a .. "' not found.")
+    end
+    hr()
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Plugin lifecycle
+-- ---------------------------------------------------------------------------
+
+function OnPluginBroadcast(msg, id, name, text)
+  if name == "MSDP" and text == "CHARACTERNAME" then
+    local newChar = (getmsdp("CHARACTERNAME") or ""):lower()
+    if newChar ~= "" and newChar ~= currentChar then
+      currentChar = newChar
+      descmemory = {}
+      loadDescDB()
+    end
+  end
+end
+
+function OnPluginSaveState()
+  saveDescDB()
+end
+
+]]>
+</script>
+</muclient>

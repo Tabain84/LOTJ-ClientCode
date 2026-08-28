@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="iso-8859-1"?>
+<!DOCTYPE muclient>
+
+<muclient>
+<plugin
+   name="LotJ_Autosave"
+   author="Tabain"
+   id="aa7b15ef8634c6ec2fe51622"
+   language="Lua"
+   purpose="Autosaves the world file on a timer"
+   date_written="2026-05-17"
+   requires="4.40"
+   version="1.0"
+   >
+<description trim="y">
+<![CDATA[
+Saves the world file in-place on a recurring timer.
+
+Aliases:
+  autosave interval <minutes>  - set the save interval (default: 15)
+  autosave now                 - force a save immediately
+  autosave status              - show current interval setting
+]]>
+</description>
+</plugin>
+
+<timers>
+  <timer
+    name="autosave_timer"
+    second="0"
+    minute="15"
+    hour="0"
+    script="do_autosave"
+    enabled="y"
+    active_closed="n"
+  >
+  </timer>
+</timers>
+
+<aliases>
+  <alias
+    match="autosave interval *"
+    script="set_interval"
+    enabled="y"
+  >
+  </alias>
+  <alias
+    match="autosave now"
+    script="force_save"
+    enabled="y"
+  >
+  </alias>
+  <alias
+    match="autosave status"
+    script="show_status"
+    enabled="y"
+  >
+  </alias>
+</aliases>
+
+<script>
+<![CDATA[
+
+SAVE_INTERVAL_MINUTES = 15  -- default
+
+function do_autosave ()
+  local world_file = GetInfo (54)
+  if world_file and world_file ~= "" then
+    Save (world_file, true)
+  end
+end
+
+function set_interval (name, line, wildcards)
+  local mins = tonumber (wildcards[1])
+  if not mins or mins < 1 then
+    ColourNote ("red", "", "[Autosave] Invalid interval. Use a number >= 1.")
+    return
+  end
+  SAVE_INTERVAL_MINUTES = mins
+  SetTimer ("autosave_timer", 0, mins, 0)
+  EnableTimer ("autosave_timer", true)
+  ColourNote ("cyan", "", "[Autosave] Interval set to " .. mins .. " minute(s).")
+end
+
+function force_save (name, line, wildcards)
+  do_autosave ()
+end
+
+function show_status (name, line, wildcards)
+  ColourNote ("cyan", "", "[Autosave] Current interval: " .. SAVE_INTERVAL_MINUTES .. " minute(s).")
+end
+
+function OnPluginConnect ()
+  EnableTimer ("autosave_timer", true)
+end
+
+function OnPluginDisconnect ()
+  EnableTimer ("autosave_timer", false)
+end
+
+]]>
+</script>
+
+</muclient>

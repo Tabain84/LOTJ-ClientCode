@@ -1,0 +1,1349 @@
+<?xml version="1.0" encoding="iso-8859-1"?>
+<!DOCTYPE muclient>
+<muclient>
+  <plugin name="LotJCargo" author="@Johnson" id="b4f195e776cff20d17a1abd2" language="Lua"
+    purpose="Cargo Running Made Easy" save_state="y" requires="4.40" version="2.00">
+    <description trim="y">
+    </description>
+  </plugin>
+  <!--   Get our standard constants   -->
+  <include name="constants.lua" />
+  <!--   Triggers    -->
+  <triggers>
+    <!-- Price overlay: colour-codes resource prices when standing on a planet -->
+    <trigger name="cargoPriceOverlay" script="overlayPrice"
+      match="^(?P<type>.*) \( Price per unit: (?P<price>.*)\)$" regexp="y" enabled="y"
+      group="LotJCargoOverlay" omit_from_log="y" omit_from_output="y" sequence="100" />
+
+    <!-- Pod check triggers: used once at cargostart to verify ship has cargo pods -->
+    <trigger name="podCheckFound" script="podCheckHeader"
+      match="^Cargo Readout for (.*)\:$"
+      enabled="n" regexp="y" group="PodCheck" omit_from_log="y" omit_from_output="y" sequence="100" />
+    <trigger name="podCheckNone" script="podCheckFailed"
+      match="^This ship has absolutely no cargo containers\!$"
+      enabled="n" regexp="y" group="PodCheck" sequence="100" />
+    <trigger name="podCheckNoPerms" script="podCheckFailed"
+      match="^Only the owner\/pilot\/copilot may view the cargo for that ship\!$"
+      enabled="n" regexp="y" group="PodCheck" sequence="100" />
+    <trigger name="podCheckNotFound" script="podCheckFailed"
+      match="^You can\'t find that ship here\!$"
+      enabled="n" regexp="y" group="PodCheck" sequence="100" />
+
+    <!-- Pod manifest capture: reads what's actually loaded in the hold right now,
+         so cargostart can sell off any pre-existing cargo before its first buy -->
+    <trigger name="podManifestGagAll" match="^(.*)$"
+      enabled="n" regexp="y" group="PodManifest" keep_evaluating="y"
+      omit_from_log="y" omit_from_output="y" sequence="50" />
+    <trigger name="podManifestLine" script="storePodManifestLine"
+      match="^\[(\d+\s+)\] \[(.*)\] \[(\d+)\/(\d+\s+)\]$"
+      enabled="n" regexp="y" group="PodManifest" omit_from_log="y" omit_from_output="y" sequence="100" />
+    <trigger name="podManifestEnd" script="finishPodCheck"
+      match="^$"
+      enabled="n" regexp="y" group="PodManifest" omit_from_log="y" omit_from_output="y" sequence="100" />
+
+    <!-- Landing trigger: fires when Flight leaves the ship after landing -->
+    <trigger name="tradeCargo" script="onLeftShip" match="^You exit the ship\.$"
+      enabled="n" regexp="y" group="AutoCargo" sequence="100" />
+
+    <!-- AutoCargo trading triggers -->
+    <trigger name="soldCargo" script="soldCargo"
+      match="^You sell (?P<quantity>.*) units of (?P<resource>.*) for (?P<credits>.*) credits\.\nTotal profit, accounting for purchase price: (?P<profit>.*). Tax paid: (?P<tax>.*).\Z"
+      enabled="n" regexp="y" group="AutoCargo" multi_line="y" lines_to_match="2" sequence="100" />
+    <trigger name="contrasellsuccess" script="soldCargo"
+      match="^You find a contact willing to pay (?P<credits>.*) credits to unload (?P<quantity>.*) units of smuggled (?P<resource>.*)\.$"
+      group="AutoCargo" enabled="n" regexp="y" sequence="100" />
+    <trigger name="boughtcargo" script="boughtCargo"
+      match="^You purchased (?P<quantity>.*) units of (?P<resource>.*) for (?P<credits>.*) credits\.$"
+      enabled="n" regexp="y" group="AutoCargo" sequence="100" />
+    <trigger name="contrabuysuccess" script="boughtCargo"
+      match="^You pay (?P<credits>.*) credits to have (?P<quantity>.*) units of smuggled (?P<resource>.*) loaded on to your ship\.$"
+      group="AutoCargo" enabled="n" regexp="y" sequence="100" />
+    <trigger name="waitSell" script="waitSell"
+      match="^The planet\'s funds can\'t support such a sale\!$" enabled="n" regexp="y"
+      group="AutoCargo" sequence="100" />
+    <trigger name="badsale" script="errorSelling"
+      match="^You\'re not carrying any of the resource onboard\!$" group="AutoCargo" enabled="n"
+      regexp="y" sequence="100" />
+    <trigger name="contrasellfail" script="contraSellFailed"
+      match="^You fail\.\nYou lose your cargo\!\Z" lines_to_match="2" multi_line="y"
+      group="AutoCargo" enabled="n" regexp="y" sequence="100" />
+    <trigger name="contrabuyfail" script="contraBuyFailed"
+      match="^You fail\.\nYou lose your credits\!\Z" lines_to_match="2" multi_line="y"
+      group="AutoCargo" enabled="n" regexp="y" sequence="100" />
+
+    <!-- Resource/planet scan triggers -->
+    <trigger name="cargoSystemCapture" script="storeSystem" match="^(.*)\( (.*)\, (.*) \)$"
+      enabled="n" regexp="y" group="SystemCap" omit_from_log="y" omit_from_output="y" sequence="100" />
+    <trigger name="cargoStarsFailed" script="toggleSystemCapOff"
+      match="^You must hold a datapad to do this\.$" enabled="n" regexp="y" group="SystemCap"
+      sequence="100" />
+    <trigger name="cargoSystemCapDone" script="scanNext" match="^Displayed (.*) starsystems.$"
+      regexp="y" enabled="n" group="SystemCap" omit_from_log="y" omit_from_output="y" sequence="100" />
+    <trigger name="cargoBodyCapture" script="storeBody" match="^(.*) (.*)$" regexp="y" enabled="n"
+      group="BodyCap" keep_evaluating="true" omit_from_log="y" omit_from_output="y" sequence="100" />
+    <trigger name="cargoBodyCapDone" script="scanNext"
+      match="(?i)^Use\s+showplanet(?:\s+\<\w+\>)?\s+for more information\.$" regexp="y" enabled="n"
+      group="BodyCap" omit_from_log="y" omit_from_output="y" sequence="100" />
+    <trigger enabled="n" group="ResourceStart"
+      match="^You use the datapad to lookup the information\.$" name="ShowplanetSuccess"
+      script="showplanetSuccess" regexp="y" omit_from_log="y" omit_from_output="y" sequence="100" />
+    <trigger enabled="n" group="ResourceStart" match="^No such planet\.$" name="ShowplanetFailure"
+      script="showplanetFailure" regexp="y" omit_from_log="y" omit_from_output="y" sequence="100" />
+    <trigger enabled="n" group="ResourceCap" match="^Planet\: (.*)$" name="storeTempPlanet"
+      script="storeTempPlanet" regexp="y" omit_from_log="y" omit_from_output="y" sequence="100" />
+    <trigger enabled="n" group="ResourceCap" match="^Starsystem\: (.*)$" name="SystemCap"
+      script="storeTempSystem" regexp="y" omit_from_log="y" omit_from_output="y" sequence="100" />
+    <trigger enabled="n" group="ResourceCap" match="^Coordinates\: (.*) (.*) (.*)$" name="CoordCap"
+      script="storeCoords" regexp="y" omit_from_log="y" omit_from_output="y" sequence="100" />
+    <trigger enabled="n" group="ResourceCap" match="^(.*) \( Price per unit\: (.*) ?\)$"
+      name="ResourceCap" script="storeResource" regexp="y" omit_from_log="y" omit_from_output="y"
+      sequence="100" />
+    <trigger enabled="n" group="ResourceCap" match="^Tax Rate\: (.*)\%$" name="TaxCap"
+      script="storeTax" regexp="y" omit_from_log="y" omit_from_output="y" sequence="100" />
+    <trigger enabled="n" group="GagAll" match="^(.*)$" name="GagAll" regexp="y" keep_evaluating="y"
+      omit_from_log="y" omit_from_output="y" sequence="100" />
+    <trigger enabled="n" group="ResourceCap"
+      match="^Use \'SHOWPLANET \<planet\> RESOURCES\' for current resources\.$"
+      name="ResourceCoordEnd" regexp="y" omit_from_log="y" omit_from_output="y" script="resourceEnd"
+      sequence="100" />
+    <trigger enabled="n" group="ResourceCap" match="^Show what to whom\?$" regexp="y"
+      name="resourceCapEnd" script="resourceEnd" omit_from_log="n" omit_from_output="y"
+      sequence="100" />
+  </triggers>
+
+  <aliases>
+    <alias name="cargoscan" script="scanNext" match="^cargoscan$" enabled="y" regexp="y"
+      ignore_case="y" group="LotJCargo" sequence="100" />
+    <alias name="listsystems" script="listSystems" match="^listsystems$" enabled="y" ignore_case="y"
+      regexp="y" group="LotJCargo" sequence="100" />
+    <alias name="cargoBest" script="find_the_best" match="^cargobest(\s+(.*))?$" enabled="y"
+      ignore_case="y" regexp="y" group="LotJCargo" sequence="100" />
+    <alias name="cargoPrintRoutes" script="printAllRoutes"
+      match="^cargoprintroutes$" enabled="y" ignore_case="y" regexp="y"
+      group="LotJCargo" sequence="100" />
+    <alias name="cargoHelp" script="cargoHelp" match="^cargohelp(\s*(.*))?$" enabled="y" regexp="y"
+      ignore_case="y" group="LotJCargo" sequence="100" />
+    <alias name="cargoStart" script="cargoStart" match="^cargostart$" enabled="y"
+      regexp="y" ignore_case="y" group="LotJCargo" sequence="100" />
+    <alias name="cargoStop" script="cargoStop" match="^cargostop$" enabled="y"
+      regexp="y" ignore_case="y" group="LotJCargo" sequence="100" />
+    <alias name="cargoAuto" match="^cargoauto( +(.*))?$" script="cargoAuto" enabled="y" regexp="y"
+      group="LotJCargo" ignore_case="y" sequence="100" />
+    <alias name="cargoList" script="cargoList" match="^cargolist$" enabled="y" group="LotJCargo"
+      regexp="y" ignore_case="y" sequence="100" />
+    <alias name="cargoClear" script="cargoClear" match="^cargoclear$" enabled="y" group="LotJCargo"
+      ignore_case="y" regexp="y" sequence="100" />
+    <alias name="cargoEfficiency" script="displayEfficiency" match="^cargoefficiency$" enabled="y"
+      group="LotJCargo" ignore_case="y" regexp="y" sequence="100" />
+    <alias name="cargoCycle" script="toggleCycle" match="^cargocycle$" enabled="y" group="LotJCargo"
+      ignore_case="y" regexp="y" sequence="100" />
+    <alias name="cargoPlanets" script="cargoSetupPlanets" match="^cargoplanets(\s*(.*))?$"
+      enabled="y" regexp="y" group="LotJCargo" ignore_case="y" sequence="100" />
+    <alias name="cargoNext" script="flyNext" match="^cargonext$" enabled="y" group="LotJCargo"
+      ignore_case="y" regexp="y" sequence="100" />
+    <alias name="cargoTransactions" match="^cargotransactions$" script="printTransactions"
+      enabled="y" group="LotJCargo" ignore_case="y" regexp="y" sequence="100" />
+    <alias name="cargoTransactionsClear" match="^cargotransactionsclear$" script="clearTransactions"
+      enabled="y" group="LotJCargo" ignore_case="y" regexp="y" sequence="100" />
+    <alias name="cargoShip" match="^cargoship(\s*(.*))?$" script="cargoShipCmd"
+      enabled="y" group="LotJCargo" ignore_case="y" regexp="y" sequence="100" />
+  </aliases>
+
+  <timers>
+    <timer name="EfficiencyTimer" script="displayEfficiency" enabled="n" minute="5"
+      group="AutoCargo" />
+  </timers>
+
+  <script>
+<![CDATA[
+require "tprint"
+require "commas"
+require "serialize"
+require "copytable"
+
+local AUTHOR = GetPluginInfo(GetPluginID(), 2)
+local VERSION = string.format("%1.2f", GetPluginInfo(GetPluginID(), 19))
+local FLIGHT_PLUGIN_ID = "680bf1a4e5e600854747c379"
+
+local autoCargo   = false
+local cVar        = 0
+local cycle       = true
+local startTime   = 0
+local amountEarned = 0
+local scanned     = "none"
+local percent     = 0
+local numBodies   = 0
+local tempPlanet  = ""
+local tempSystem  = ""
+local activeShipName = ""  -- read from Flight on cargostart, cached here
+local previousResource = "" -- resource bought on the previous leg, sold on arrival
+local previousCost     = 0  -- credits paid for previousResource, used to compute leg profit on sale
+
+cPlanets     = {}
+systems      = {}
+routes       = {}
+transactions = {}
+
+local darkblue = RGBColourToName(GetNormalColour(5))
+local gray     = RGBColourToName(GetBoldColour(1))
+local cyan     = RGBColourToName(GetBoldColour(7))
+
+-- ============================================================
+-- FLIGHT PLUGIN INTEGRATION
+-- ============================================================
+
+-- Reads the active ship name directly out of LotJFlight's saved variables.
+-- No CallPlugin needed and no changes to LotJFlight required - this reads
+-- the same persisted state LotJFlight loads for itself on startup.
+function getFlightShipName()
+  local raw = GetPluginVariable(FLIGHT_PLUGIN_ID, "savedShips")
+  if not raw or raw == "" then return "" end
+  local label = GetPluginVariable(FLIGHT_PLUGIN_ID, "activeShipLabel") or ""
+  if label == "" then return "" end
+
+  local ok, ships = pcall(function()
+    local f = loadstring(raw)
+    if not f then return nil end
+    local env = {}
+    setfenv(f, env)
+    f()
+    return env.savedShips
+  end)
+  if not ok or not ships then return "" end
+
+  local ship = ships[label]
+  if ship and ship.name then
+    return ship.name
+  end
+  return ""
+end
+
+-- Called when "You exit the ship." fires after Flight completes a landing.
+function onLeftShip()
+  if not autoCargo then return end
+  -- cVar was already advanced correctly by flyNext() before this flight began.
+  -- We don't re-derive it from MSDP here - MSDP's PLANET variable can lag
+  -- behind the "You exit the ship." message by an unpredictable amount, and
+  -- trusting a stale read would silently undo a correct advance.
+  DoAfterSpecial(1, 'beginTrade()', sendto.script)
+end
+
+-- ============================================================
+-- SAVE / LOAD
+-- ============================================================
+
+function OnPluginInstall()
+  loadstring(GetVariable("cPlanets")     or "")()
+  loadstring(GetVariable("transactions") or "")()
+  loadstring(GetVariable("routes")       or "")()
+  loadstring(GetVariable("systems")      or "")()
+
+  autoCargo = GetVariable("autoCargo") == "true"
+  EnableTriggerGroup("AutoCargo", autoCargo)
+  cVar      = tonumber(GetVariable("cVar")) or 0
+  cycle     = GetVariable("cycle") ~= "false"
+
+  SetOption("enable_aliases", true)
+  SetOption("enable_timers", true)
+  SetOption("enable_triggers", true)
+  SetOption("enable_scripts", true)
+end
+
+function OnPluginSaveState()
+  SetVariable("autoCargo",     tostring(autoCargo))
+  SetVariable("cVar",          cVar)
+  SetVariable("cycle",         tostring(cycle))
+  SetVariable("cPlanets",      (cPlanets     and serialize.save("cPlanets"))     or "")
+  SetVariable("transactions",  (transactions and serialize.save("transactions")) or "")
+  SetVariable("routes",        (routes       and serialize.save("routes"))       or "")
+  SetVariable("systems",       (systems      and serialize.save("systems"))      or "")
+end
+
+-- ============================================================
+-- PLUGIN CHECK
+-- ============================================================
+
+require "checkplugin"
+function OnPluginListChanged()
+  do_plugin_check_now(FLIGHT_PLUGIN_ID, "LotJFlight")
+  do_plugin_check_now("b2c06b3dcc775c0ede861316", "LotJCalc")
+end
+
+-- ============================================================
+-- CARGO SESSION CONTROL
+-- ============================================================
+
+function cargoStart(name, line, args)
+  if not cPlanets or #cPlanets == 0 then
+    ColourNote("red","","LotJCargo: No cargo route set. Use 'cargoplanets' or 'cargobest' first.")
+    return
+  end
+  activeShipName = getFlightShipName()
+  if activeShipName == "" then
+    ColourNote("red","","LotJCargo: No active ship found in LotJFlight. Use 'flyship load <label>' first.")
+    return
+  end
+  -- Verify the ship has cargo pods before starting
+  ColourNote("yellow","","LotJCargo: Checking ship '"..activeShipName.."' for cargo pods...")
+  EnableTriggerGroup("PodCheck", true)
+  SendNoEcho("listcargo \""..activeShipName.."\"")
+end
+
+local initialCargo = {}   -- resource types found in the hold at session start
+local sellQueue     = {}  -- queue of leftover types still to be sold off before the first buy
+
+function podCheckHeader(name, line, args)
+  EnableTriggerGroup("PodCheck", false)
+  initialCargo = {}
+  EnableTriggerGroup("PodManifest", true)
+end
+
+function storePodManifestLine(name, list, args)
+  local resType = Trim(args[2] or "")
+  if resType == "" or resType:lower() == "(empty)" then return end
+  local seen = false
+  for _, v in ipairs(initialCargo) do
+    if v:lower() == resType:lower() then seen = true break end
+  end
+  if not seen then
+    initialCargo[#initialCargo+1] = resType
+  end
+end
+
+function finishPodCheck()
+  EnableTriggerGroup("PodManifest", false)
+
+  -- Find which planet in the route we are currently on via MSDP
+  dofile(GetPluginInfo(GetPluginID(), 20) .. "LotJMSDPHelper.lua")
+  local currentPlanet = getmsdp("PLANET") or ""
+  local found = false
+  if currentPlanet ~= "" then
+    for i, v in ipairs(cPlanets) do
+      if v.name:lower() == currentPlanet:lower() then
+        cVar = i
+        found = true
+        break
+      end
+    end
+  end
+  if not found then
+    cVar = 1
+    ColourNote("yellow","","LotJCargo: Current planet not on route, starting from planet 1 ("..cPlanets[1].name..").")
+  else
+    ColourNote("yellow","","LotJCargo: Starting from: "..cPlanets[cVar].name..".")
+  end
+
+  startTime        = os.time()
+  amountEarned     = 0
+  previousResource = ""
+  previousCost     = 0
+  toggleACOn()
+  ColourNote("yellow","","LotJCargo: Session started. Ship: '"..activeShipName.."'. Route: "..#cPlanets.." planets.")
+
+  -- Build the sell-off queue: anything already in the hold that isn't
+  -- this planet's target resource needs to be cleared before we can buy.
+  sellQueue = {}
+  local target = getResource()
+  for _, v in ipairs(initialCargo) do
+    if v:lower() ~= target:lower() then
+      sellQueue[#sellQueue+1] = v
+    end
+  end
+
+  if #sellQueue > 0 then
+    ColourNote("yellow","","LotJCargo: Ship already has cargo aboard. Selling off "..#sellQueue.." type(s) before starting.")
+    sellNextFromQueue()
+  else
+    beginTrade()
+  end
+end
+
+function sellNextFromQueue()
+  local res = table.remove(sellQueue, 1)
+  if not res then
+    buyResource()
+    return
+  end
+  sendSell(res)
+  -- soldCargo / badsale / contraSellFailed will call afterSell, which drains
+  -- the queue further or moves on to buying once it's empty
+end
+
+function podCheckFailed(name, line, args)
+  EnableTriggerGroup("PodCheck", false)
+  ColourNote("red","","LotJCargo: Cannot start - "..line)
+  ColourNote("red","","LotJCargo: Make sure you are outside a ship with cargo pods and that it is set up in LotJFlight.")
+end
+
+function cargoStop(name, line, args)
+  toggleACOff()
+  ColourNote("yellow","","LotJCargo: Cargo session stopped.")
+end
+
+-- ============================================================
+-- TRADING
+-- ============================================================
+
+local pendingSell = ""  -- resource name currently being sold, "" if none in flight
+
+function sendSell(resourceName)
+  local contraband = getContraband()
+  local shipName    = activeShipName
+  pendingSell = resourceName
+  local sellCmd = (contraband:lower() == "yes" or contraband:lower() == "on")
+    and "sellcontraband" or "sellcargo"
+  Send(sellCmd.." \""..shipName.."\" \""..resourceName.."\" all")
+end
+
+function beginTrade()
+  local resource = getResource()
+  local shipName  = activeShipName
+
+  if shipName == "" then
+    ColourNote("red","","LotJCargo: No active ship. Cannot trade.")
+    toggleACOff()
+    return
+  end
+
+  ColourNote("yellow","","LotJCargo: Landed on "..getName()..". Beginning trade.")
+
+  -- Sell whatever we bought on the previous leg, if different from what we want here
+  if previousResource ~= "" and previousResource ~= resource then
+    sendSell(previousResource)
+    -- afterSell() runs once the sell resolves (success or "nothing to sell")
+  else
+    buyResource()
+  end
+end
+
+function buyResource()
+  local resource   = getResource()
+  local contraband = getContraband()
+  local shipName   = activeShipName
+
+  if resource == "" or resource:lower() == "none" then
+    flyNext()
+    return
+  end
+
+  if contraband:lower() == "yes" or contraband:lower() == "on" then
+    Send("buycontraband \""..shipName.."\" \""..resource.."\" all")
+  else
+    Send("buycargo \""..shipName.."\" \""..resource.."\" all")
+  end
+  -- boughtCargo trigger will call flyNext when done
+end
+
+-- Called after a sell resolves (success or "nothing of that type"), whether
+-- it was the normal per-leg sell or a step in the initial hold-clearing queue.
+function afterSell()
+  pendingSell = ""
+  if #sellQueue > 0 then
+    sellNextFromQueue()
+  else
+    buyResource()
+  end
+end
+
+function waitSell()
+  -- Temporary failure (planet funds too low) - retry the same sell after a delay
+  if pendingSell ~= "" then
+    DoAfterSpecial(5, 'sendSell("'..pendingSell..'")', sendto.script)
+  else
+    DoAfterSpecial(5, 'beginTrade()', sendto.script)
+  end
+end
+
+function errorSelling()
+  -- badsale: nothing left of that type to sell
+  afterSell()
+end
+
+function soldCargo(name, list, args)
+  if args.quantity ~= nil and args.resource ~= nil then
+    if args.credits ~= nil then
+      local credits = tonumber(args.credits) or 0
+      -- Only count this toward efficiency if it closes out a leg we actually
+      -- bought this session (matches previousResource). Selling off leftover
+      -- cargo of unknown origin (the initial hold-clearing queue) has no
+      -- known cost basis, so it can't contribute to a "profit per leg" figure.
+      if previousResource ~= "" and previousResource:lower() == args.resource:lower() then
+        amountEarned  = amountEarned + (credits - previousCost)
+        previousCost  = 0
+      end
+      local planet = ""
+      pcall(function()
+        dofile(GetPluginInfo(GetPluginID(), 20) .. "LotJMSDPHelper.lua")
+        planet = getmsdp("PLANET") or ""
+      end)
+      addTransaction(os.time(), "sell", args.resource,
+        tonumber(args.quantity) or -1,
+        credits,
+        (planet ~= "" and planet) or "Unknown")
+    end
+  end
+  afterSell()
+end
+
+function boughtCargo(name, list, args)
+  if args.quantity ~= nil and args.resource ~= nil then
+    if args.credits ~= nil then
+      local planet = ""
+      pcall(function()
+        dofile(GetPluginInfo(GetPluginID(), 20) .. "LotJMSDPHelper.lua")
+        planet = getmsdp("PLANET") or ""
+      end)
+      addTransaction(os.time(), "buy", args.resource,
+        tonumber(args.quantity) or -1,
+        tonumber(args.credits)  or -1,
+        (planet ~= "" and planet) or "Unknown")
+    end
+  end
+  -- Remember what we bought and what it cost, so the completed profit for
+  -- this leg only gets counted once it's actually sold on the next planet.
+  previousResource = args.resource or ""
+  previousCost     = tonumber(args.credits) or 0
+  flyNext()
+end
+
+function contraSellFailed(name, line, args)
+  -- Contraband sell failed (cargo lost); nothing more to sell of this type
+  afterSell()
+end
+
+function contraBuyFailed(name, line, args)
+  -- Contraband buy failed; move on to next planet
+  flyNext()
+end
+
+-- ============================================================
+-- ROUTE NAVIGATION
+-- ============================================================
+
+function flyNext()
+  cVar = cVar + 1
+  if cVar > #cPlanets then
+    if cycle then
+      cVar = 1
+    else
+      ColourNote("yellow","","LotJCargo: End of route reached and cycling is OFF. Stopping.")
+      cVar = #cPlanets
+      toggleACOff()
+      return
+    end
+  end
+  ColourNote("yellow","","LotJCargo: Flying to "..getName().."...")
+  Execute("flyto " .. getName())
+end
+
+function getName()
+  if #cPlanets == 0 or cVar > #cPlanets then return "" end
+  return cPlanets[cVar].name
+end
+
+function getResource()
+  if #cPlanets == 0 or cVar > #cPlanets then return "" end
+  return cPlanets[cVar].resource
+end
+
+function getContraband()
+  if #cPlanets == 0 or cVar > #cPlanets then return "no" end
+  return cPlanets[cVar].contraband or "no"
+end
+
+-- ============================================================
+-- AC TOGGLE
+-- ============================================================
+
+function toggleACOn()
+  autoCargo = true
+  EnableTriggerGroup("AutoCargo", true)
+  EnableTimer("EfficiencyTimer", true)
+  ColourNote("yellow","","LotJCargo: AutoCargo ON.")
+end
+
+function toggleACOff()
+  autoCargo = false
+  EnableTriggerGroup("AutoCargo", false)
+  EnableTimer("EfficiencyTimer", false)
+  ColourNote("yellow","","LotJCargo: AutoCargo OFF.")
+end
+
+function cargoAuto(name, list, args)
+  if args[1] == "on" then
+    toggleACOn()
+  elseif args[1] == "off" then
+    toggleACOff()
+  else
+    if autoCargo then toggleACOff() else toggleACOn() end
+  end
+end
+
+function toggleCycle()
+  cycle = not cycle
+  ColourNote("yellow","","LotJCargo: Cycling is "..(cycle and "ON" or "OFF")..".")
+end
+
+-- ============================================================
+-- SHIP COMMAND (cross-reference to Flight)
+-- ============================================================
+
+function cargoShipCmd(name, line, args)
+  local arg = Trim(args[1] or "")
+  if arg == "" then
+    -- Show what ship cargo is currently reading from Flight
+    local sname = getFlightShipName()
+    if sname ~= "" then
+      ColourNote(gray,"","LotJCargo will use ship '",cyan,"",sname,gray,"","' from LotJFlight.")
+    else
+      ColourNote("red","","No active ship found in LotJFlight. Use 'flyship load <label>' to set one.")
+    end
+  else
+    ColourNote("yellow","","Ship management has moved to LotJFlight.")
+    ColourNote("yellow","","Use 'flyship setup <label>' to define a ship, then 'flyship load <label>' to activate it.")
+    ColourNote("yellow","","LotJCargo will automatically use whatever ship is active in LotJFlight.")
+  end
+end
+
+-- ============================================================
+-- PLANET ROUTE SETUP
+-- ============================================================
+
+local cargoPlanetsUsage =
+  "Usage: cargoplanets                 - opens a step-by-step setup wizard\n" ..
+  "       cargoplanets setup           - same as above\n" ..
+  "       cargoplanets <planet1>,<resource1>,<trafficking>,<planet2>,<resource2>,<trafficking>...\n" ..
+  "       cargoplanets best <number> [on/off]"
+
+function cargoPlanetsWizard()
+  local numWorlds = tonumber(utils.inputbox("Number of planets on cargo route?", "Number of Planets", "3", GetInfo(23), GetInfo(215)))
+  if not numWorlds or numWorlds < 1 then
+    ColourNote("red","","LotJCargo: Setup cancelled.")
+    return
+  end
+
+  local addItems = {}
+  for i = 1, numWorlds do
+    local pname = utils.inputbox("Name of planet "..i.."?", "Planet "..i.." of "..numWorlds, "", GetInfo(23), GetInfo(215))
+    if not pname or pname == "" then
+      ColourNote("red","","LotJCargo: Setup cancelled.")
+      return
+    end
+    local presource = utils.inputbox("Resource to buy on "..pname.."?", "Resource for "..pname, "", GetInfo(23), GetInfo(215))
+    if not presource or presource == "" then
+      ColourNote("red","","LotJCargo: Setup cancelled.")
+      return
+    end
+    local pcontra = utils.inputbox("Use buy/sellcontraband on "..pname.."? (yes/no)", "Contraband for "..pname, "no", GetInfo(23), GetInfo(215))
+    if not pcontra or pcontra == "" then
+      ColourNote("red","","LotJCargo: Setup cancelled.")
+      return
+    end
+    addItems[#addItems+1] = Trim(pname)
+    addItems[#addItems+1] = Trim(presource)
+    addItems[#addItems+1] = Trim(pcontra)
+  end
+
+  if not AllItemsAreValid(addItems) then return end
+  cPlanets = {}
+  ColourNote("yellow","","Cargo planet list cleared.")
+  local i = 1
+  while i <= #addItems - 2 do
+    local planet = { name = addItems[i], resource = addItems[i+1], contraband = addItems[i+2] }
+    table.insert(cPlanets, planet)
+    ColourNote("yellow","","("..planet.name..","..planet.resource..","..planet.contraband..") added.")
+    i = i + 3
+  end
+  ColourNote("yellow","","LotJCargo: Route set via setup wizard - "..#cPlanets.." planets.")
+  OnPluginSaveState()
+  BroadcastPlugin(999, "reload")
+end
+
+function cargoSetupPlanets(name, line, args)
+  if not args or args[1] == "" or args[1]:lower() == "setup" then
+    cargoPlanetsWizard()
+    return
+  end
+  local planet   = {}
+  local addItems = {}
+  if string.find(args[1], ",", 0, true) then
+    addItems = utils.split(args[1], ",")
+  elseif args[1]:find("best") then
+    local parts     = utils.split(args[1], " ")
+    local bestNum   = tonumber(parts[3]) or 0
+    local contra    = (parts[4] ~= "" and parts[4]) or "no"
+    if bestNum < 1 or bestNum > #bestMatches then
+      ColourNote("red","","Invalid best route index. Run 'cargobest' first then choose a valid index.")
+      return
+    end
+    local bestRoute = bestMatches[bestNum].route
+    if not bestRoute then
+      ColourNote("red","","Could not find best route #"..bestNum)
+      return
+    end
+    cPlanets = {}
+    for i = 1, #bestRoute - 1, 1 do
+      planet = {
+        name       = bestRoute[i],
+        resource   = routes[bestRoute[i]][bestRoute[i+1]].resource or "",
+        contraband = contra,
+      }
+      cPlanets[#cPlanets + 1] = planet
+      ColourNote("yellow","","("..planet.name..","..planet.resource..","..planet.contraband..") added to cargo planets.")
+    end
+    ColourNote("yellow","","Loaded "..#cPlanets.." planets from cargobest route #"..bestNum..".")
+    OnPluginSaveState()
+    BroadcastPlugin(999, "reload")
+    return
+  else
+    ColourNote("red","",cargoPlanetsUsage)
+    return
+  end
+
+  if not AllItemsAreValid(addItems) then return end
+  cPlanets = {}
+  ColourNote("yellow","","Cargo planet list cleared.")
+  local i = 1
+  while i <= #addItems - 2 do
+    planet = { name = Trim(addItems[i]), resource = Trim(addItems[i+1]), contraband = Trim(addItems[i+2]) }
+    table.insert(cPlanets, planet)
+    ColourNote("yellow","","("..planet.name..","..planet.resource..","..planet.contraband..") added.")
+    i = i + 3
+  end
+  OnPluginSaveState()
+  BroadcastPlugin(999, "reload")
+end
+
+function AllItemsAreValid(items)
+  if #items % 3 ~= 0 then
+    ColourNote("red","",cargoPlanetsUsage)
+    return false
+  end
+  for i = 1, #items, 3 do
+    items[i] = Trim(items[i])
+    local found = false
+    for k, v in pairs(systems) do
+      for a, b in pairs(v.bodies) do
+        if items[i]:lower() == b.name:lower() then found = true end
+      end
+    end
+    if not found then
+      ColourNote("red","","Invalid planet: '"..items[i].."'.")
+      return false
+    end
+  end
+  for i = 2, #items, 3 do
+    items[i] = Trim(items[i])
+    local found = items[i]:lower() == "none"
+    if not found then
+      for k, v in pairs(systems) do
+        for a, b in pairs(v.bodies) do
+          for c, d in pairs(b.resources) do
+            if items[i]:lower() == d.name:lower() then found = true end
+          end
+        end
+      end
+    end
+    if not found then
+      ColourNote("red","","Invalid resource: '"..items[i].."'.")
+      return false
+    end
+  end
+  for i = 3, #items, 3 do
+    items[i] = Trim(items[i])
+    local v = items[i]:lower()
+    if v ~= "yes" and v ~= "no" and v ~= "on" and v ~= "off" then
+      ColourNote("red","","Invalid contraband option '"..items[i].."'. Must be yes/no/on/off.")
+      return false
+    end
+  end
+  return true
+end
+
+-- ============================================================
+-- DISPLAY COMMANDS
+-- ============================================================
+
+function cargoList()
+  if #cPlanets == 0 then
+    ColourNote("red","","Cargo route is empty. Use 'cargoplanets' to set one up.")
+    return
+  end
+  ColourNote(gray,"","Cargo list: ",cyan,"",#cPlanets,gray,""," planets.")
+  ColourNote(gray,"",string.rep("-", 57))
+  ColourNote(gray,"","[",darkblue,"","Curr:",gray,"","] [",darkblue,"",string.format("%-14s","Planet:"),gray,"","] [",darkblue,"",string.format("%-20s","Resource:"),gray,"","] [",darkblue,"",string.format("%-7s","Contra:"),gray,"","]")
+  for i, v in ipairs(cPlanets) do
+    ColourNote(gray,"","[",cyan,"",string.format("%-5s",((i == cVar and "*") or "")),gray,"","] [",cyan,"",string.format("%-14s",v.name),gray,"","] [",cyan,"",string.format("%-20s",v.resource),gray,"","] [",cyan,"",string.format("%-7s",v.contraband),gray,"","]")
+  end
+  OnPluginSaveState()
+  BroadcastPlugin(999, "reload")
+end
+
+function cargoClear(name, list, args)
+  cPlanets       = {}
+  startTime      = 0
+  amountEarned   = 0
+  cVar           = 0
+  cycle          = true
+  activeShipName   = ""
+  previousResource = ""
+  previousCost     = 0
+  ColourNote("yellow","","LotJCargo: Route cleared.")
+  toggleACOff()
+  OnPluginSaveState()
+  BroadcastPlugin(999, "reload")
+end
+
+-- ============================================================
+-- EFFICIENCY / TRANSACTIONS
+-- ============================================================
+
+function displayEfficiency()
+  local elapsed = os.time() - startTime
+  if amountEarned == 0 or elapsed < 1 then return end
+  ColourNote("silver","","Completed-leg profit: ",cyan,"",commas(amountEarned),"silver",""," Elapsed: ",cyan,"",displayTime(elapsed))
+  ColourNote("silver","","Profit per hour: ",cyan,"",commas(string.format("%d",(amountEarned / elapsed * 3600))))
+  if previousResource ~= "" then
+    ColourNote("silver","","(Currently holding unsold ",cyan,"",previousResource,"silver",""," - its profit will count once sold.)")
+  end
+end
+
+function displayTime(secs)
+  local parts = {}
+  local intervals = {
+    {315705600, "decades"},  {31570560, "years"}, {2630880, "months"},
+    {604800,    "weeks"},    {86400,    "days"},   {3600,    "hours"},
+    {60,        "mins"},     {1,        "secs"},
+  }
+  for _, iv in ipairs(intervals) do
+    if secs >= iv[1] then
+      local n = math.floor(secs / iv[1])
+      secs = secs - n * iv[1]
+      parts[#parts+1] = n .. " " .. iv[2]
+    end
+  end
+  return table.concat(parts, ", ")
+end
+
+function addTransaction(timestamp, ttype, resource, qty, credits, planet)
+  transactions[#transactions+1] = {
+    timestamp = timestamp, type = ttype, resource = resource,
+    quantity  = qty,       credits = credits, planet = planet,
+  }
+end
+
+function printTransactions()
+  local total = 0
+  ColourNote("white","","[",
+    "yellow","",string.format("%30s"," Timestamp "),
+    "white","","] [","yellow","",string.format("%-11s","Transaction"),
+    "white","","] [","yellow","",string.format("%-15s","Resource"),
+    "white","","] [","yellow","",string.format("%-7s","Quantity"),
+    "white","","] [","yellow","",string.format("%-10s","Credits"),
+    "white","","] [","yellow","",string.format("%-15s","Planet"),
+    "white","","]")
+  for _, v in ipairs(transactions) do
+    ColourTell("white","","[ ","yellow","",string.format("%30s",os.date("%A, %b %d - %H:%M:%S",v.timestamp)),"white",""," ] ")
+    ColourTell("white","","[ ","yellow","",string.format("%-11s",v.type),"white","","] [ ")
+    ColourTell("white","","[ ","yellow","",string.format("%-15s",v.resource),"white","","] [ ")
+    ColourTell("white","","[ ","yellow","",string.format("%-7s",commas(v.quantity)),"white","","] [ ")
+    ColourTell("white","","[ ",((v.type=="sell" and "lime") or "red"),"",string.format("%-10s",commas(v.credits)),"white","","] [ ")
+    ColourNote("white","","[ ","yellow","",string.format("%-15s",v.planet),"white","","]")
+    total = total + ((v.type=="buy" and -v.credits) or v.credits)
+  end
+  ColourNote("cyan","",#transactions,"white",""," transactions stored.")
+  ColourNote("white","","Total credit balance: ","cyan","",commas(total))
+end
+
+function clearTransactions()
+  transactions = {}
+  ColourNote("white","","LotJCargo: Transactions cleared.")
+end
+
+-- ============================================================
+-- PRICE OVERLAY
+-- ============================================================
+
+local prices = {}
+
+function calculate_price_comparison()
+  prices = {}
+  for _, sys in ipairs(systems) do
+    for _, body in ipairs(sys.bodies) do
+      for _, res in pairs(body.resources) do
+        if prices[res.name] then
+          table.insert(prices[res.name], res.price)
+        else
+          prices[res.name] = { res.price }
+        end
+      end
+    end
+  end
+  for k, v in pairs(prices) do
+    local min, max, sum = v[1], v[1], 0
+    for _, p in ipairs(v) do
+      if p > max then max = p end
+      if p < min then min = p end
+      sum = sum + p
+    end
+    v.min = min
+    v.max = max
+    v.avg = sum / #v
+  end
+end
+
+function get_price_color(ptype, price)
+  if not prices or not prices[ptype] then return "cyan" end
+  local min, max = prices[ptype].min, prices[ptype].max
+  if max == min then return "white" end
+  local value = ((price - min) / (max - min)) * 100
+  if     value < 10 then return "lime"
+  elseif value < 30 then return "darkgreen"
+  elseif value < 50 then return "green"
+  elseif value < 60 then return "white"
+  elseif value < 70 then return "orange"
+  elseif value < 90 then return "red"
+  else                    return "darkred"
+  end
+end
+
+function overlayPrice(name, line, args)
+  local ptype = Trim(args.type)
+  local price = tonumber(args.price)
+  if not price then
+    ColourNote("red","","LotJCargo price overlay error: invalid price.")
+    return
+  end
+  ColourNote("gray","",string.format("%-20s",ptype).." ( White price per unit: ",get_price_color(ptype,price),"",string.format("%2.2f",price),"gray","",")")
+end
+
+-- ============================================================
+-- RESOURCE / SYSTEM SCAN
+-- ============================================================
+
+function scanNext(name, list, args)
+  toggleSystemCapOff()
+  toggleBodyCapOff()
+  if scanned == "none" then
+    SendNoEcho("config -prompt")
+    EnableTriggerGroup("GagAll", true)
+    clearTables()
+    ColourNote("silver","","Starting resource scan...")
+    scanned = "systems"
+    SendNoEcho("stars")
+    toggleSystemCapOn()
+  elseif scanned == "systems" then
+    scanned = "planet"
+    SendNoEcho("planets")
+    toggleBodyCapOn()
+  elseif scanned == "planet" then
+    scanned = "moon"
+    SendNoEcho("moons")
+    toggleBodyCapOn()
+  elseif scanned == "moon" then
+    scanned = "resources"
+    numBodies = 0
+    for k, v in pairs(systems) do
+      for ka, va in pairs(v.bodies) do
+        numBodies = numBodies + 1
+        tempPlanet = ""
+        tempSystem = ""
+        SendNoEcho("showplanet \""..va.name.."\"")
+        SendNoEcho("showplanet \""..va.name.."\" resources")
+        SendNoEcho("show")
+        EnableTriggerGroup("ResourceStart", true)
+      end
+    end
+  elseif scanned == "resources" then
+    scanned = "none"
+    EnableTriggerGroup("ResourceStart", false)
+    EnableTriggerGroup("GagAll", false)
+    SendNoEcho("config +prompt")
+    ColourNote("silver","","Scan complete. Found ",cyan,"",#systems,"silver",""," systems with ",cyan,"",numBodies,"silver",""," planets.")
+    calculate_price_comparison()
+    generateRoutes()
+    listSystems()
+  end
+end
+
+function clearTables()
+  systems = {}
+  ColourNote("yellow","","Cargo tables cleared.")
+end
+
+function storeSystem(name, list, args)
+  if args[1] and args[2] and args[3] then
+    systems[#systems+1] = { name=Trim(args[1]), x=tonumber(args[2]), y=tonumber(args[3]), bodies={} }
+  end
+end
+
+function storeBody(name, list, args)
+  local storage = { name="", type="", tax=0, x=0, y=0, z=0, resources={} }
+  for k, v in pairs(systems) do
+    if string.find(args[0], v.name) then
+      local bodyName = Trim(string.sub(args[0], 1, string.find(args[0], v.name)-1))
+      storage.name = bodyName
+      storage.type = scanned
+      v.bodies[#v.bodies+1] = storage
+    end
+  end
+end
+
+function storeTempPlanet(name, list, args)
+  tempPlanet = Trim(args[1])
+end
+
+function storeTempSystem(name, list, args)
+  tempSystem = Trim(args[1])
+end
+
+function storeCoords(name, list, args)
+  for k, v in pairs(systems) do
+    for ka, va in pairs(v.bodies) do
+      if va.name == tempPlanet then
+        va.x = tonumber(args[1])
+        va.y = tonumber(args[2])
+        va.z = tonumber(args[3])
+      end
+    end
+  end
+end
+
+function storeTax(name, list, args)
+  for k, v in pairs(systems) do
+    for ka, va in pairs(v.bodies) do
+      if va.name == tempPlanet then
+        va.tax = tonumber(args[1])
+      end
+    end
+  end
+end
+
+function storeResource(name, list, args)
+  for k, v in pairs(systems) do
+    for ka, va in pairs(v.bodies) do
+      if va.name == tempPlanet then
+        va.resources[#va.resources+1] = { name=Trim(args[1]), price=tonumber(args[2]) }
+      end
+    end
+  end
+end
+
+function showplanetSuccess(name, list, args)
+  EnableTriggerGroup("ResourceCap", true)
+  EnableTriggerGroup("GagAll", true)
+end
+
+function showplanetFailure(name, list, args)
+  EnableTriggerGroup("ResourceCap", false)
+  EnableTriggerGroup("GagAll", false)
+  EnableTriggerGroup("ResourceStart", false)
+  ColourNote("red","","Invalid planet name during scan.")
+end
+
+function resourceEnd(name, list, args)
+  EnableTriggerGroup("ResourceCap", false)
+  DeleteLines(1)
+  percent = percent + 1
+  ColourNote("silver","",string.format("%.0f", (percent*100)/(numBodies*2)).."% complete.")
+  if percent >= numBodies * 2 then
+    percent = 0
+    EnableTriggerGroup("GagAll", false)
+    scanNext()
+  end
+end
+
+function toggleSystemCapOn()  EnableTriggerGroup("SystemCap", true)  end
+function toggleSystemCapOff() EnableTriggerGroup("SystemCap", false) end
+function toggleBodyCapOn()    EnableTriggerGroup("BodyCap",   true)  end
+function toggleBodyCapOff()   EnableTriggerGroup("BodyCap",   false) end
+
+function listSystems(name, list, args)
+  local tempsystems = copytable.deep(systems)
+  for i, sys in ipairs(tempsystems) do
+    for a, body in ipairs(sys.bodies) do
+      ColourNote("silver","",i..".","red","",body.name,"silver","",":")
+      if #body.resources == 0 then
+        ColourNote("silver","","  None.")
+      end
+      table.sort(body.resources, function(v1,v2) return v1.price < v2.price end)
+      for k, res in ipairs(body.resources) do
+        ColourNote("silver","",string.format("  %-16s : ",res.name),get_price_color(res.name,res.price),"",string.format("%5.2f",res.price))
+      end
+    end
+  end
+end
+
+-- ============================================================
+-- ROUTE CALCULATION
+-- ============================================================
+
+function distance(a, b)
+  return math.sqrt(((a.x-b.x)^2)+((a.y-b.y)^2))
+end
+
+function calculateRouteValue(sys1, sys2, resourcecost1, resourcecost2, tax1, tax2)
+  local dist  = distance(sys1, sys2)
+  local time  = (((dist * 10) / 95) * 1000 / 50) * 2 + 350
+  local profit = (resourcecost1 * ((100-tax1)/100)) - (resourcecost2 * ((100-tax2)/100))
+  return profit, time
+end
+
+function generateRoutes()
+  routes = {}
+  for _, sys1 in pairs(systems) do
+    for _, sys2 in pairs(systems) do
+      if sys1 ~= sys2 then
+        for _, body1 in pairs(sys1.bodies) do
+          for _, body2 in pairs(sys2.bodies) do
+            if body1 ~= body2 then
+              for _, res1 in pairs(body1.resources) do
+                for _, res2 in pairs(body2.resources) do
+                  if res1.name == res2.name then
+                    local profit, time = calculateRouteValue(sys1, sys2, res2.price, res1.price, body2.tax, body1.tax)
+                    local value = profit / time
+                    if value > 0 and time < 600 then
+                      if not routes[body1.name] then routes[body1.name] = {} end
+                      if not routes[body1.name][body2.name] or routes[body1.name][body2.name].value < value then
+                        routes[body1.name][body2.name] = { value=value, profit=profit, time=time, resource=res1.name }
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  OnPluginSaveState()
+end
+
+function printAllRoutes(name, line, args)
+  local num = 0
+  for k, v in pairs(routes) do
+    for i, j in pairs(v) do
+      num = num + 1
+      ColourNote("white","",string.format("%3d",num)..") "..string.format("%-10s",k).." -> "..string.format("%-10s",i)..":"..string.format("%-15s",j.resource).." ("..string.format("%.2f",j.profit).."/"..string.format("%d",j.time)..")="..string.format("%.2f",j.value*1000))
+    end
+  end
+end
+
+local circularRoutes = {}
+local iterations = 0
+
+local function nodeInRoute(route, node)
+  for k, v in ipairs(route) do
+    if k > 1 and v == node then return true end
+  end
+  return false
+end
+
+function find_most_valuable_route(graph, maxStops)
+  circularRoutes = {}
+  iterations = 0
+  for start_node, _ in pairs(graph) do
+    local stack   = {{start_node, {start_node}, 0}}
+    local visited = 0
+    while #stack > 0 do
+      local top = table.remove(stack)
+      local current_node, route, value = top[1], top[2], top[3]
+      if current_node == start_node and visited > 1 then
+        circularRoutes[#circularRoutes+1] = { route=copytable.deep(route), value=(value/(#route-1)) }
+      else
+        for neighbor, neighbor_value in pairs(graph[current_node] or {}) do
+          if #route <= maxStops and not nodeInRoute(route, neighbor) then
+            local newRoute = copytable.deep(route)
+            newRoute[#newRoute+1] = neighbor
+            iterations = iterations + 1
+            visited    = visited + 1
+            table.insert(stack, {neighbor, newRoute, value + neighbor_value.value * 1000})
+          end
+        end
+      end
+    end
+  end
+  table.sort(circularRoutes, function(a,b) return a.value > b.value end)
+end
+
+bestMatches = {}
+function find_the_best(name, line, args)
+  local t0       = GetInfo(232)
+  local maxStops = 5
+  local parts    = utils.split(args[1], " ")
+  local search   = ""
+  if #parts > 1 then
+    if tonumber(parts[2]) then
+      maxStops = tonumber(parts[2])
+      for i = 3, #parts do search = search.." "..parts[i] end
+    else
+      for i = 2, #parts do search = search.." "..parts[i] end
+    end
+  end
+  find_most_valuable_route(routes, maxStops)
+  local t1 = GetInfo(232)
+  ColourNote("white","","Searched "..iterations.." routes in "..string.format("%1.3f",t1-t0).." seconds.")
+  ColourNote("white","","Best routes up to ","red","",maxStops,"white",""," planets matching ","red","",((search=="" and "anything") or Trim(search))..":")
+  bestMatches = {}
+  local prevNum, prevValue = 0, 0
+  for i, v in ipairs(circularRoutes) do
+    local route = v.route
+    local value = v.value
+    local searchTrim = Trim(search):lower()
+    if search == "" or
+       string.match(route[1]:lower(), searchTrim) or
+       (routes[route[1]] and routes[route[1]][route[2]] and string.match(routes[route[1]][route[2]].resource:lower(), searchTrim)) then
+      if #route ~= prevNum or string.format("%0.4f",value) ~= string.format("%0.4f",prevValue) then
+        bestMatches[#bestMatches+1] = { route=route, value=value }
+        if #bestMatches >= 10 then break end
+      end
+      prevNum   = #route
+      prevValue = value
+    end
+  end
+  if #bestMatches == 0 then
+    ColourNote("red","","No routes found matching '"..Trim(search).."'.")
+  else
+    for i, v in ipairs(bestMatches) do
+      local route = v.route
+      ColourTell("white","",string.format("%2d",i).." ")
+      for a = 1, #route do
+        local resLabel = ""
+        if a < #route and routes[route[a]] and routes[route[a]][route[a+1]] then
+          resLabel = " ("..string.format("%-11s", routes[route[a]][route[a+1]].resource):gsub("Precious","Prc"):gsub("Common","Cmn")..")"
+        end
+        ColourTell("white","",string.format("%9s",route[a]),"darkgray","",resLabel,"gray","",((a<#route and " -> ") or ""))
+      end
+      ColourNote("darkgray",""," = Value: ","red","",string.format("%0.2f",v.value))
+    end
+  end
+end
+
+-- ============================================================
+-- HELP
+-- ============================================================
+
+local commands = {
+  { name="cargoScan",
+    desc="Scan every system in the galaxy into the cargo database.",
+    args={} },
+  { name="cargoBest",
+    desc="Find the most profitable route from the scanned database.",
+    args={
+      { name="<none>",              desc="Show top routes galaxy-wide." },
+      { name="<keyword>",           desc="Filter results by planet or resource name." },
+      { name="<num_planets> <keyword>", desc="Limit max route length and filter by keyword." },
+    } },
+  { name="cargoPlanets",
+    desc="Define your cargo route manually, via a setup wizard, or from a cargobest result.",
+    args={
+      { name="<none> / setup", desc="Opens a step-by-step popup wizard to enter each planet." },
+      { name="<p1>,<res1>,<contra>,<p2>,<res2>,<contra>...", desc="Comma-separated planet/resource/contraband triplets." },
+      { name="best <number> [on/off]", desc="Load route from cargobest result. Optional on/off sets contraband." },
+    } },
+  { name="cargoList",
+    desc="Show the current cargo route.",
+    args={} },
+  { name="cargoStart",
+    desc="Begin automated cargo running from the current planet.",
+    args={} },
+  { name="cargoStop",
+    desc="Stop automated cargo running.",
+    args={} },
+  { name="cargoAuto",
+    desc="Toggle or set automated cargo running.",
+    args={
+      { name="on/off", desc="Explicitly enable or disable." },
+    } },
+  { name="cargoCycle",
+    desc="Toggle whether to loop the route or stop at the end.",
+    args={} },
+  { name="cargoNext",
+    desc="Manually skip to the next planet in the route.",
+    args={} },
+  { name="cargoClear",
+    desc="Clear the cargo route and reset session state.",
+    args={} },
+  { name="cargoEfficiency",
+    desc="Show credits earned and rate for this session.",
+    args={} },
+  { name="cargoShip",
+    desc="Show which ship cargo will use (managed by LotJFlight).",
+    args={} },
+  { name="cargoTransactions",
+    desc="Print the full transaction log for this session.",
+    args={} },
+  { name="cargoTransactionsClear",
+    desc="Clear the transaction log.",
+    args={} },
+  { name="listSystems",
+    desc="List all systems and resource prices from the last scan.",
+    args={} },
+  { name="cargoPrintRoutes",
+    desc="Print every stored point-to-point route from the last scan.",
+    args={} },
+  { name="cargoHelp",
+    desc="Show this help. Use 'cargohelp <command>' for detail.",
+    args={
+      { name="<command>", desc="Show detailed help for the given command." },
+    } },
+}
+
+function cargoHelp(name, line, args)
+  local query = Trim(args[1] or "")
+  local header = GetPluginInfo(GetPluginID(),1).." v"..VERSION.." by "..AUTHOR
+  if query == "" then
+    ColourNote("white","",header)
+    ColourNote("white","","Use 'cargohelp <command>' for argument detail.")
+    Note("")
+    ColourNote("cyan","","--- Getting Started ---")
+    ColourNote("silver","","  1. cargoscan               - scan galaxy resource data (do once)")
+    ColourNote("silver","","  2. cargobest               - find best routes")
+    ColourNote("silver","","  3. cargoplanets best <n>   - load route #n from cargobest results")
+    ColourNote("silver","","     (or just 'cargoplanets' - opens a popup wizard to enter planets by hand)")
+    ColourNote("silver","","  4. flyship load <label>    - activate your ship in LotJFlight")
+    ColourNote("silver","","  5. cargostart              - begin the run")
+    Note("")
+    ColourNote("cyan","","--- All Commands ---")
+    for _, cmd in ipairs(commands) do
+      ColourNote("red","",string.format("%-26s",cmd.name),"silver",""," "..cmd.desc)
+    end
+    Note("")
+  else
+    local found = false
+    ColourNote("white","",header)
+    for _, cmd in ipairs(commands) do
+      if string.match(cmd.name:lower(), query:lower()) then
+        found = true
+        ColourNote("red","",cmd.name,"silver",""," : "..cmd.desc)
+        if #cmd.args == 0 then
+          ColourNote("silver","","  No arguments.")
+        else
+          for _, arg in ipairs(cmd.args) do
+            ColourNote("red","",string.format("  %-30s",arg.name),"silver",""," "..arg.desc)
+          end
+        end
+        Note("")
+      end
+    end
+    if not found then
+      ColourNote("red","","Command '"..query.."' not found. Type 'cargohelp' for the full list.")
+    end
+  end
+end
+
+]]>
+  </script>
+  <!--   Plugin help    -->
+  <aliases>
+    <alias script="OnHelp" match="LotJCargo:help" enabled="y" />
+  </aliases>
+  <script>
+<![CDATA[
+function OnHelp()
+  world.Note(world.GetPluginInfo(world.GetPluginID(), 3))
+end
+]]>
+  </script>
+</muclient>

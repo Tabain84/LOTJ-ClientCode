@@ -1,0 +1,378 @@
+<?xml version="1.0" encoding="iso-8859-1"?>
+<!DOCTYPE muclient>
+
+<muclient>
+<plugin
+   name="LotJSessionTimer"
+   author="LotJClient"
+   id="a3f72c1d8b04e96f5a1b2c3d"
+   language="Lua"
+   purpose="Tracks cumulative login time and active (non-AFK) time per character"
+   save_state="y"
+   requires="4.73"
+   version="2.0"
+   >
+<description trim="y">
+<![CDATA[
+== LotJ Session Timer ==
+
+Tracks cumulative total logged-in time and active (non-AFK) time
+per character across ALL sessions. Data persists between logins.
+
+COMMANDS
+--------
+sessiontime          - Show total, active, and AFK time for current character
+sessiontime <name>   - Show stored time for a specific character name
+sessionlist          - List all characters with stored time data
+sessionreset         - Reset timers for the current character (asks for confirm)
+sessionreset confirm - Actually perform the reset
+
+Times accumulate automatically. No setup required.
+]]>
+</description>
+</plugin>
+
+<include name="constants.lua"/>
+
+<triggers>
+  <trigger
+     name="afkOn"
+     match="You are now afk."
+     enabled="y"
+     script="OnAFKStart"
+     sequence="100"
+     keep_evaluating="y"
+  />
+  <trigger
+     name="afkOff"
+     match="You are no longer afk."
+     enabled="y"
+     script="OnAFKEnd"
+     sequence="100"
+     keep_evaluating="y"
+  />
+  <trigger
+     name="afkPrompt"
+     match="-[AFK MODE]--Type-AFK-to-return!--[AFK MODE]-"
+     enabled="y"
+     script="OnAFKPrompt"
+     sequence="100"
+     keep_evaluating="y"
+  />
+</triggers>
+
+<aliases>
+  <alias
+     name="showSessionTime"
+     match="^sessiontime( +(.+))?$"
+     enabled="y"
+     regexp="y"
+     script="ShowSessionTime"
+     sequence="100"
+  />
+  <alias
+     name="listSessionTime"
+     match="sessionlist"
+     enabled="y"
+     script="ListSessionTime"
+     sequence="100"
+  />
+  <alias
+     name="resetSessionTime"
+     match="^sessionreset( +confirm)?$"
+     enabled="y"
+     regexp="y"
+     script="ResetSessionTime"
+     sequence="100"
+  />
+</aliases>
+
+<script>
+<![CDATA[
+
+require "serialize"
+
+-- ----------------------------------------------------------------
+-- Runtime state
+-- ----------------------------------------------------------------
+local charName      = ""    -- current character (lowercase key)
+local sessionStart  = nil   -- os.time() when this login began
+local afkStart      = nil   -- os.time() when AFK began
+local isAFK         = false
+
+-- Persistent per-character totals (loaded from saved variables):
+--   charData[name].totalSecs  = all logged-in seconds ever
+--   charData[name].afkSecs    = all AFK seconds ever
+-- charList = ordered list of known character names
+charData = {}
+charList = {}
+
+-- ----------------------------------------------------------------
+-- Persistence
+-- ----------------------------------------------------------------
+
+local function saveData()
+  SetVariable("charData", serialize.save("charData"))
+  SetVariable("charList", serialize.save("charList"))
+end
+
+local function loadData()
+  loadstring(GetVariable("charData") or "")()
+  loadstring(GetVariable("charList") or "")()
+  charData = charData or {}
+  charList = charList or {}
+end
+
+local function ensureChar(name)
+  if not charData[name] then
+    charData[name] = { totalSecs = 0, afkSecs = 0 }
+    local found = false
+    for _, v in ipairs(charList) do
+      if v == name then found = true; break end
+    end
+    if not found then
+      table.insert(charList, name)
+    end
+  end
+end
+
+-- ----------------------------------------------------------------
+-- Flush live session seconds into charData without resetting baseline.
+-- Safe to call repeatedly; advances sessionStart/afkStart to now.
+-- ----------------------------------------------------------------
+
+local function flushSession()
+  if not sessionStart or charName == "" then return end
+  ensureChar(charName)
+
+  local now = os.time()
+
+  -- Total elapsed since last flush
+  local elapsed = now - sessionStart
+  charData[charName].totalSecs = charData[charName].totalSecs + elapsed
+  sessionStart = now
+
+  -- AFK elapsed since last flush (if currently AFK)
+  if isAFK and afkStart then
+    local afkElap = now - afkStart
+    charData[charName].afkSecs = charData[charName].afkSecs + afkElap
+    afkStart = now
+  end
+end
+
+-- ----------------------------------------------------------------
+-- Formatting
+-- ----------------------------------------------------------------
+
+local function capitalize(s)
+  return (s:gsub("^%l", string.upper))
+end
+
+local function fmtTime(secs)
+  secs = math.max(0, math.floor(secs))
+  local totalHours = math.floor(secs / 3600)
+  local months  = math.floor(secs / (86400 * 30))
+  local rem     = secs - months * (86400 * 30)
+  local weeks   = math.floor(rem / (86400 * 7))
+  rem           = rem - weeks * (86400 * 7)
+  local days    = math.floor(rem / 86400)
+  rem           = rem - days * 86400
+  local hours   = math.floor(rem / 3600)
+
+  local parts = {}
+  if months > 0 then table.insert(parts, months .. (months == 1 and " month"  or " months"))  end
+  if weeks  > 0 then table.insert(parts, weeks  .. (weeks  == 1 and " week"   or " weeks"))   end
+  if days   > 0 then table.insert(parts, days   .. (days   == 1 and " day"    or " days"))    end
+  if hours  > 0 or #parts == 0 then
+    table.insert(parts, hours .. (hours == 1 and " hour" or " hours"))
+  end
+
+  return table.concat(parts, ", ") .. "  (" .. totalHours .. "h total)"
+end
+
+local function printStats(name, data)
+  local total  = data.totalSecs
+  local afk    = data.afkSecs
+  local active = math.max(0, total - afk)
+  local bar    = string.rep("-", 50)
+  ColourNote("cyan",   "", bar)
+  ColourNote("cyan",   "", "  Session Timer  [ " .. capitalize(name) .. " ]")
+  ColourNote("cyan",   "", bar)
+  ColourNote("white",  "", string.format("  Total logged-in  : %s", fmtTime(total)))
+  ColourNote("green",  "", string.format("  Active (non-AFK) : %s", fmtTime(active)))
+  ColourNote("yellow", "", string.format("  AFK time         : %s", fmtTime(afk)))
+  ColourNote("cyan",   "", bar)
+end
+
+-- ----------------------------------------------------------------
+-- Commands
+-- ----------------------------------------------------------------
+
+function ShowSessionTime(name, line, wildcards)
+  local target = (wildcards[2] or ""):match("^%s*(.-)%s*$"):lower()
+
+  if target ~= "" then
+    if charData[target] then
+      printStats(target, charData[target])
+    else
+      ColourNote("red", "", "[SessionTimer] No data found for: " .. target)
+    end
+    return
+  end
+
+  if charName == "" then
+    ColourNote("red", "", "[SessionTimer] Character name not yet received from MSDP.")
+    ColourNote("red", "", "               Try again in a moment, or: sessiontime <name>")
+    return
+  end
+
+  flushSession()
+
+  if isAFK then
+    ColourNote("yellow", "", "[SessionTimer] Status: Currently AFK")
+  else
+    ColourNote("green",  "", "[SessionTimer] Status: Active")
+  end
+
+  printStats(charName, charData[charName])
+end
+
+function ListSessionTime(name, line, wildcards)
+  flushSession()
+  local bar = string.rep("-", 50)
+  ColourNote("cyan", "", bar)
+  ColourNote("cyan", "", "  Session Timer  [ All Characters ]")
+  ColourNote("cyan", "", bar)
+  if #charList == 0 then
+    ColourNote("white", "", "  No data recorded yet.")
+  else
+    local grandTotal  = 0
+    local grandAFK    = 0
+    for _, cname in ipairs(charList) do
+      local d = charData[cname]
+      if d then
+        local active = math.max(0, d.totalSecs - d.afkSecs)
+        ColourNote("white",  "", "  " .. capitalize(cname))
+        ColourNote("white",  "", string.format("    Total  : %s", fmtTime(d.totalSecs)))
+        ColourNote("green",  "", string.format("    Active : %s", fmtTime(active)))
+        grandTotal = grandTotal + d.totalSecs
+        grandAFK   = grandAFK   + d.afkSecs
+      end
+    end
+    local grandActive = math.max(0, grandTotal - grandAFK)
+    ColourNote("cyan",  "", bar)
+    ColourNote("white", "", "  ALL CHARACTERS")
+    ColourNote("white", "", string.format("    Total  : %s", fmtTime(grandTotal)))
+    ColourNote("green", "", string.format("    Active : %s", fmtTime(grandActive)))
+  end
+  ColourNote("cyan", "", bar)
+end
+
+function ResetSessionTime(name, line, wildcards)
+  local confirmed = (wildcards[1] or ""):find("confirm")
+
+  if charName == "" then
+    ColourNote("red", "", "[SessionTimer] No active character to reset.")
+    return
+  end
+
+  if not confirmed then
+    ColourNote("yellow", "", "[SessionTimer] This will erase ALL stored time for: " .. capitalize(charName))
+    ColourNote("yellow", "", "               Type 'sessionreset confirm' to proceed.")
+    return
+  end
+
+  charData[charName] = { totalSecs = 0, afkSecs = 0 }
+  sessionStart       = os.time()
+  afkStart           = isAFK and os.time() or nil
+  saveData()
+  ColourNote("cyan", "", "[SessionTimer] Data reset for: " .. capitalize(charName))
+end
+
+-- ----------------------------------------------------------------
+-- AFK events
+-- ----------------------------------------------------------------
+
+function OnAFKStart(name, line, wildcards)
+  if not isAFK then
+    isAFK    = true
+    afkStart = os.time()
+  end
+end
+
+function OnAFKEnd(name, line, wildcards)
+  if isAFK then
+    -- Flush the now-closed AFK period immediately and save
+    flushSession()
+    isAFK    = false
+    afkStart = nil
+    saveData()
+  end
+end
+
+function OnAFKPrompt(name, line, wildcards)
+  if not isAFK then
+    OnAFKStart(name, line, wildcards)
+  end
+end
+
+-- ----------------------------------------------------------------
+-- MSDP: pick up character name
+-- ----------------------------------------------------------------
+
+function OnPluginBroadcast(msg, id, name, text)
+  if msg == 91 and text == "CHARACTERNAME" then
+    dofile(GetPluginInfo(GetPluginID(), 20) .. "LotJMSDPHelper.lua")
+    local c = (getmsdp("CHARACTERNAME") or ""):lower()
+    if c ~= "" and c ~= charName then
+      if charName ~= "" then
+        flushSession()
+        saveData()
+      end
+      charName     = c
+      sessionStart = os.time()
+      isAFK        = false
+      afkStart     = nil
+      ensureChar(charName)
+    end
+  end
+end
+
+-- ----------------------------------------------------------------
+-- Plugin lifecycle
+-- ----------------------------------------------------------------
+
+function OnPluginInstall()
+  loadData()
+  sessionStart = os.time()
+end
+
+function OnPluginConnect()
+  sessionStart = os.time()
+  isAFK        = false
+  afkStart     = nil
+end
+
+function OnPluginDisconnect()
+  flushSession()
+  saveData()
+  sessionStart = nil
+  charName     = ""
+  isAFK        = false
+  afkStart     = nil
+end
+
+function OnPluginSaveState()
+  flushSession()
+  saveData()
+end
+
+function OnPluginClose()
+  flushSession()
+  saveData()
+end
+
+]]>
+</script>
+
+</muclient>

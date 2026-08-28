@@ -1,0 +1,398 @@
+<?xml version="1.0" encoding="iso-8859-1"?>
+<!DOCTYPE muclient>
+<!-- Combined bank plugin: merges LotJ_bank_management (@Flek, @Adrian) and
+     LotJ_BankRebalance (@daljo) into a single plugin, with the rebalance
+     logic fixed. -->
+
+<muclient>
+<plugin
+   name="LotJ_Bank"
+   author="@Flek, @Adrian, @daljo"
+   id="5022236fee25556f1f379366"
+   language="Lua"
+   purpose="fbank deposit/withdraw across all accounts, plus bank rebalance to equalize them."
+   save_state="y"
+   date_written="2026-05-05 00:00:00"
+   requires="5.06"
+   version="2.0"
+   >
+<description trim="y">
+<![CDATA[
+LotJ_Bank - combined bank management plugin.
+
+Commands:
+  bank list                Standard LotJ command. Plugin auto-captures
+                           your account numbers each time you run it.
+  fbank deposit <amount>   Deposit <amount> total, split evenly across
+                           all known accounts.
+  fbank withdraw <amount>  Withdraw <amount> total, split evenly across
+                           all known accounts.
+  bank rebalance           Equalize the credit balance across all your
+                           accounts (must be standing in a bank).
+  bankhelp                 Show this help.
+
+Notes:
+  - Run "bank list" inside a bank at least once after login so the plugin
+    learns your account numbers. After that, fbank works anywhere; bank
+    rebalance still requires you to be in a bank since it issues
+    bank list / withdraw / deposit commands.
+  - Carry cap is assumed to be 2,000,000 credits. If your character has
+    a different cap, edit BANK_CARRY_MAX in the script section below.
+  - Rebalance uses MSDP MONEYINV (from LotJMSDPHandler) to know how much
+    you are carrying. If MSDP is unavailable it falls back to 0 carried,
+    which still works but may need a second run to fully balance.
+
+Originally:
+  - LotJ_bank_management by @Flek and @Adrian (fbank alias)
+  - LotJ_BankRebalance   by @daljo            (bank rebalance)
+Combined and fixed 2026.
+]]>
+</description>
+
+</plugin>
+
+
+<!--  Get our standard constants -->
+
+<include name="constants.lua"/>
+
+
+<triggers>
+</triggers>
+
+
+<!--  Aliases  -->
+
+<aliases>
+
+  <!-- fbank deposit/withdraw <amount>: split evenly across all known accounts. -->
+  <alias
+   match="^fbank\s+(\w+)\s+(\d+)\s*$"
+   regexp="y"
+   enabled="y"
+   send_to="12"
+   ignore_case="y"
+   sequence="100"
+  >
+  <send>
+local action = ([==[%1]==]):lower()
+local amount = tonumber([==[%2]==])
+
+if action ~= "deposit" and action ~= "withdraw" then
+  ColourNote("red", "", "fbank: action must be 'deposit' or 'withdraw'.")
+  return
+end
+if not amount or amount &lt; 1 then
+  ColourNote("red", "", "fbank: amount must be a positive number.")
+  return
+end
+
+-- Pull the account list from the persisted variable.
+local nums = GetVariable("banknums") or ""
+local list = {}
+for n in nums:gmatch("(%d+)") do
+  table.insert(list, n)
+end
+
+if #list == 0 then
+  ColourNote("red", "", "fbank: no accounts known yet. Run 'bank list' inside a bank first.")
+  return
+end
+
+local per = math.floor(amount / #list)
+if per &lt; 1 then
+  ColourNote("red", "", "fbank: amount too small to split across " .. #list .. " accounts.")
+  return
+end
+
+for _, acct in ipairs(list) do
+  Send("bank " .. acct .. " " .. action .. " " .. per)
+end
+  </send>
+  </alias>
+
+  <!-- bank rebalance: queue rebalance and trigger a bank list to drive it. -->
+  <alias
+   match="bank rebalance"
+   enabled="y"
+   send_to="12"
+   ignore_case="y"
+   sequence="100"
+  >
+  <send>
+pendingRebalance = true
+DoAfterSpecial(5, "RebalanceTimeout()", sendto.script)
+Send("bank list")
+  </send>
+  </alias>
+
+  <!-- Help -->
+  <alias
+   match="bankhelp"
+   enabled="y"
+   send_to="12"
+   ignore_case="y"
+   sequence="100"
+  >
+  <send>OnHelp()</send>
+  </alias>
+
+  <alias
+   script="OnHelp"
+   match="LotJ_Bank:help"
+   enabled="y"
+  >
+  </alias>
+
+</aliases>
+
+
+<!--  Script  -->
+
+<script>
+<![CDATA[
+
+-- ----------------------------------------------------------------------
+-- Configuration
+-- ----------------------------------------------------------------------
+
+-- Maximum credits a character can carry on LotJ.  Adjust if your
+-- character has a different cap.
+BANK_CARRY_MAX = 2000000
+
+-- ----------------------------------------------------------------------
+-- State
+-- ----------------------------------------------------------------------
+
+bankAccounts     = bankAccounts     or {}
+pendingRebalance = pendingRebalance or false
+bankListCapturing = false
+
+-- ----------------------------------------------------------------------
+-- Line receiver: replaces XML triggers entirely.
+-- Called by MUSHclient for every line of incoming text (ANSI stripped).
+-- ----------------------------------------------------------------------
+
+local function CountKeys(t)
+  local n = 0
+  for _ in pairs(t) do n = n + 1 end
+  return n
+end
+
+function OnPluginLineReceived(sLine)
+  -- Strip ANSI colour codes before any matching
+  sLine = sLine:gsub("\27%[[%d;]*%a", "")
+
+  -- Header line: contains "Account" and "Amount"
+  if sLine:find("Account") and sLine:find("Amount") then
+    bankAccounts = {}
+    bankListCapturing = true
+    return
+  end
+
+  if not bankListCapturing then return end
+
+  -- Blank/whitespace line = end of bank list
+  if sLine:match("^%s*$") then
+    bankListCapturing = false
+    -- Persist for fbank
+    local nums = ""
+    for acct, _ in pairs(bankAccounts) do
+      nums = nums .. acct .. ","
+    end
+    SetVariable("banknums", nums)
+    -- Run rebalance if queued
+    if pendingRebalance then
+      pendingRebalance = false
+      RunRebalance()
+    end
+    return
+  end
+
+  -- Split the line into whitespace-separated tokens.
+  -- For 3-col rows: tokens[1]=acct, tokens[2]=Yes/No, tokens[3]=amount
+  -- For 2-col rows: tokens[1]=acct, tokens[2]=amount
+  local tokens = {}
+  for tok in sLine:gmatch("%S+") do
+    table.insert(tokens, tok)
+  end
+
+  local acct, raw_amount
+  if #tokens >= 3 and tokens[1]:match("^%d+$") then
+    -- 3-column format: account / secured / amount
+    acct = tokens[1]
+    raw_amount = tokens[3]
+  elseif #tokens >= 2 and tokens[1]:match("^%d+$") then
+    -- 2-column format: account / amount
+    acct = tokens[1]
+    raw_amount = tokens[2]
+  end
+
+  if acct and raw_amount then
+    local n = tonumber((raw_amount:gsub("%D", "")))
+    if n then
+      bankAccounts[acct] = n
+    else
+    end
+  end
+end
+
+
+
+-- ----------------------------------------------------------------------
+-- Help
+-- ----------------------------------------------------------------------
+
+function OnHelp()
+  Note(GetPluginInfo(GetPluginID(), 3))
+end
+
+-- ----------------------------------------------------------------------
+-- MSDP lookup for carried credits.  Returns a number, or nil if unknown.
+-- ----------------------------------------------------------------------
+
+local function getCarriedFromMSDP()
+  local rc, result = CallPlugin("b3aae34498d5bf19b5b2e2af", "msdpval", "MONEYINV")
+  if rc == 0 and result and result ~= "" then
+    return tonumber(result)
+  end
+  return nil
+end
+
+-- ----------------------------------------------------------------------
+-- Timeout: if bank list never came back, clear the pending flag so the
+-- next legitimate bank list does not silently kick off a rebalance.
+-- ----------------------------------------------------------------------
+
+function RebalanceTimeout()
+  if pendingRebalance then
+    pendingRebalance = false
+    ColourNote("yellow", "",
+      "bank rebalance: timed out waiting for bank list. Are you in a bank?")
+  end
+end
+
+-- ----------------------------------------------------------------------
+-- Pop one (key, value) from a table.  Order is unspecified; we just
+-- need any entry.
+-- ----------------------------------------------------------------------
+
+local function popOne(t)
+  for k, v in pairs(t) do return k, v end
+  return nil
+end
+
+-- ----------------------------------------------------------------------
+-- Rebalance logic.  Called from the BankListEnd trigger after the
+-- account list has been freshly captured.
+-- ----------------------------------------------------------------------
+
+function RunRebalance()
+  -- Snapshot the captured accounts.
+  local accts = {}
+  local total = 0
+  local n     = 0
+  for acct, creds in pairs(bankAccounts) do
+    accts[acct] = creds
+    total = total + creds
+    n = n + 1
+  end
+
+  if n == 0 then
+    ColourNote("red", "", "bank rebalance: no accounts captured. Are you in a bank?")
+    return
+  end
+  if n == 1 then
+    Note("bank rebalance: only one account; nothing to balance.")
+    return
+  end
+
+  local ideal    = math.floor(total / n)
+  local leftover = total - (ideal * n)
+  Note(string.format(
+    "Rebalancing %d accounts: %s credits each (%d left over, will end up in your pocket).",
+    n, ideal, leftover))
+
+  -- Figure out how much we are currently carrying.
+  local carried = getCarriedFromMSDP()
+  if not carried then
+    carried = 0
+    ColourNote("yellow", "",
+      "(MSDP MONEYINV unavailable - assuming 0 carried. May need a second pass.)")
+  end
+
+  -- Build withdraw / deposit work lists.
+  local withdraws = {}
+  local deposits  = {}
+  for acct, creds in pairs(accts) do
+    if creds > ideal then
+      withdraws[acct] = creds - ideal
+    elseif creds < ideal then
+      deposits[acct] = ideal - creds
+    end
+  end
+
+  -- Process: pull from over-funded accounts up to carry cap, push into
+  -- under-funded accounts, repeat until both lists are empty.
+  local iterations = 0
+  while next(withdraws) or next(deposits) do
+    iterations = iterations + 1
+    if iterations > 1000 then
+      ColourNote("red", "",
+        "bank rebalance: aborting; too many iterations (likely a bug, please report).")
+      return
+    end
+
+    local progressed = false
+
+    -- Withdraw up to the carry cap.
+    while carried < BANK_CARRY_MAX and next(withdraws) do
+      local acct, amt = popOne(withdraws)
+      local space = BANK_CARRY_MAX - carried
+      if amt > space then
+        Send("bank " .. acct .. " withdraw " .. space)
+        withdraws[acct] = amt - space
+        carried = BANK_CARRY_MAX
+      else
+        Send("bank " .. acct .. " withdraw " .. amt)
+        withdraws[acct] = nil
+        carried = carried + amt
+      end
+      progressed = true
+    end
+
+    -- Deposit while we have credits to deposit.
+    while carried > 0 and next(deposits) do
+      local acct, amt = popOne(deposits)
+      if amt > carried then
+        Send("bank " .. acct .. " deposit " .. carried)
+        deposits[acct] = amt - carried
+        carried = 0
+      else
+        Send("bank " .. acct .. " deposit " .. amt)
+        deposits[acct] = nil
+        carried = carried - amt
+      end
+      progressed = true
+    end
+
+    -- Safety: if neither inner loop did anything, we're stuck.
+    if not progressed then
+      if next(withdraws) then
+        ColourNote("red", "",
+          "bank rebalance: stuck - carry full but withdrawals still pending. Aborting.")
+      elseif next(deposits) then
+        ColourNote("red", "",
+          "bank rebalance: stuck - no carried credits and no withdrawals left. Aborting.")
+      end
+      return
+    end
+  end
+
+  Note("Rebalance commands sent. Run 'bank list' to verify.")
+end
+
+]]>
+</script>
+
+</muclient>

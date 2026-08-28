@@ -1,0 +1,981 @@
+<?xml version="1.0" encoding="iso-8859-1" ?> 
+<!DOCTYPE muclient> 
+<!--  Saved on Wednesday, July 25, 2012, 7:14 PM   -->  
+<muclient>
+<plugin name="LotJFlight" author="@Johnson" id="680bf1a4e5e600854747c379" language="Lua" purpose="Flight Made Easy" save_state="y" requires="4.40" version="1.51">
+<description trim="y">
+<![CDATA[ 
+'FlyHelp'      - To see the list of commands associated with this plugin.
+ChangeLog - 
+v1.45 -
+	Added flyclear alias to reset all variables before a new flight.
+v1.44 -
+	Correctly prompts for exit directions and landing preference when using flyfinish.
+	Added flystatus alias to display current flight information.
+v1.42 -
+	Fixed auto landing mechanism.
+  ]]> 
+  </description>
+  </plugin>
+<!--   Get our standard constants   --> 
+	<include name="constants.lua" /> 
+<!--   Triggers    --> 
+<triggers>
+	<trigger name="LaunchComp" match="^Launch complete\.$" script="calcPlanet" group="Flight" enabled="n" regexp="y" sequence="100" />
+	<trigger name="CalcDone" match="^\[Status\]\: Hyperspace calculations have been completed\.$" script="calcDone" group="Flight" enabled="n" regexp="y" sequence="100" />
+	<trigger name="HyperComp" match="^Hyperjump complete\.$" script="coursePlanet" group="Flight" enabled="n" regexp="y" sequence="100" />
+	<trigger name="OrbitObtained" match="^You begin orbiting (.*)\.$" script="doLand" group="Flight" enabled="n" regexp="y" sequence="100" />
+	<trigger name="LandGrabStart" match="^Possible choices for (.*)\:$" script="startLandGrab" group="Flight" enabled="n" regexp="y" sequence="100" />
+	<trigger name="MatchLine" match="^(.*)$" script="landGrab" group="landGrab" enabled="n" regexp="y" keep_evaluating="y" omit_from_log="n" omit_from_output="n" sequence="100" />
+	<trigger name="LandGrabEnd" match="^$" script="endLandGrab" group="landGrab" enabled="n" regexp="y" sequence="100" />
+	<trigger name="LandStarted" match="^You begin to land on (.*)\.$" script="landing" group="Flight" enabled="n" regexp="y" sequence="100" />
+	<trigger name="LandComp" match="^Landing sequence complete\.$" script="endFlight" group="Flight" enabled="n" regexp="y" sequence="100" />
+	<trigger name="Proximity" match="^You are too close to (.*) to make the jump to lightspeed\!$" script="waitHyper" group="Flight" enabled="n" regexp="y" sequence="100" />
+	<trigger name="landsitelocked" match="^Restricted Landing pad\. Limited to clans members and ships only\.$" script="landNext" group="Flight" enabled="n" regexp="y" sequence="100" />
+	<trigger name="LeftShip" match="^You exit the ship\.$" script="reenterCheck" group="Flight" enabled="n" regexp="y" sequence="100" />
+  <trigger name="squadronlaunched" match="^(?P<fightertype>.+?) '(?P<fightername>.+?)' launches from a hangar on (?P<hangartype>.+?) '(?P<hangarname>.+?)'\,(.*)$" script="fighterGrab" group="Squadron" enabled="y" regexp="y" sequence="100" />
+  <trigger name="squadronview" match="^(L\[(.*)\]\:P\[(.*)\] )?(?P<fightertype>.+?) '(?P<fightername>.+?)'((\s+[\d-]+\s[\d-]+\s[\d-]+|\s+Prox\: \d+))?$" script="fighterShow" group="Squadron" enabled="y" regexp="y" sequence="100" />
+  <trigger match="^Checking hyperspace course integrity\. Please wait\.$" script="calcEntered" group="Flight" regexp="y" sequence="100" />
+  <trigger match="^Please wait until the ship has finished its current maneuver\.$" script="waitHyper" group="Flight" regexp="y" sequence="100" />
+
+
+</triggers>
+
+<aliases>
+	<alias name="Flytoarg" match="flyto *" script="beginFlight" enabled="y" group="FlightCmd" ignore_case="y" sequence="100" />
+	<alias name="Flyfinish" match="^flyfinish (.*)$" script="finishFlight" regexp="y" enabled="y" group="FlightCmd" ignore_case="y" sequence="100" />
+	<alias name="Flystatus" match="flystatus" script="flightStatus" enabled="y" group="FlightCmd" ignore_case="y" sequence="100" />
+	<alias name="Flyauto" match="^flyauto( +(.*))?$" script="flyAuto" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
+	<alias name="Flyclear" match="flyclear" script="flyClear" enabled="y" regexp="n" group="FlightCmd" ignore_case="y" sequence="100" />
+	<alias name="FlyHelp" match="^flyhelp$" script="flightHelp" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
+  <alias match="^flychecksale$" script="toggleCheckSale" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
+	<alias name="FlyReenterToggle" match="^flyreenter(\s*(.*))?$" script="toggleReenter" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
+	<alias name="fighterclear" match="fighterclear" script="fighterClear" enabled="y" regexp="n" group="FlightCmd" ignore_case="y" sequence="100" />
+  <alias match="^flyroute(.*)$" script="beginRoute" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
+  <alias match="^flyland(\s*(.*))?$" script="flyLand" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
+  <alias match="^flyship(.*)$" script="flyShip" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
+  <alias match="^flydest(.*)$" script="flyDest" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
+
+</aliases>
+<!--   Script    --> 
+<script>
+<![CDATA[
+local shipName = ""
+local hatchCode = -1
+local shipEnterDirs = ""
+local shipLeaveDirs = ""
+local pilotToNav = ""
+local navToPilot = ""
+local planetName = ""
+local lastPlanet = ""
+local autoFly = false
+local landingSites = {}
+local landingSiteNum = 0
+local landgrabbing = false
+local landPreference = -1
+local hangars = {}
+local reentership = false
+local hypertries = 0
+local checkSale = false
+local dirsEntered = false
+local navEntered = false
+local hyperCompleted = false
+local routeQueue = {}
+local shipLoaded = false
+-- Saved ships: { label = { name, hatch, enterDirs, leaveDirs, pilotToNav, navToPilot } }
+savedShips = {}
+loadstring(GetVariable("savedShips") or "")()
+local activeShipLabel = GetVariable("activeShipLabel") or ""
+
+-- Destination registry: { name = { type="planet"|"sector"|"station", sx, sy, [lx, ly, lz, speed, land] } }
+savedDests = {}
+loadstring(GetVariable("savedDests") or "")()
+
+
+
+landPref = {}
+loadstring(GetVariable("landPref") or "")()
+
+local darkblue = RGBColourToName(GetNormalColour(5))
+local gray = RGBColourToName(GetBoldColour(1))
+local cyan = RGBColourToName(GetBoldColour(7))
+
+
+require "tprint"
+require "pairsByKeys"
+require "serialize"
+
+math.randomseed(os.time())
+
+
+-- ============================================================
+-- HELPER: resolve destination type from registry or default
+-- ============================================================
+function resolveDestType(name)
+  if savedDests[name:lower()] then
+    return savedDests[name:lower()]
+  end
+  return { type = "planet" }
+end
+
+-- ============================================================
+-- LAUNCH SEQUENCE
+-- ============================================================
+function doLaunchSequence(dest)
+  planetName = dest
+  local info = resolveDestType(dest)
+  hyperCompleted = false
+  Send("pilot")
+  Send("autopilot off")
+  Send("launch confirm")
+  Send("shields on")
+  Note("Flying to: '" .. planetName .. "' [" .. info.type .. "]")
+  toggleFlyOn()
+  if info.type == "planet" then
+    if landPref[dest:lower()] then
+      ColourNote("yellow","","Using saved landing preference '"..landPref[dest:lower()].."'.")
+    else
+      ColourNote("red","","No landing preference saved, using automatic landing.")
+    end
+  elseif info.type == "sector" then
+    ColourNote("yellow","","Destination is a sector waypoint - will jump onward after arriving.")
+  elseif info.type == "station" then
+    ColourNote("yellow","","Destination is a station. Sys coords: '"..(info.sx and info.sx.." "..info.sy or "?").."', approach speed: "..(info.speed or "?")..".")
+  end
+end
+
+
+-- ============================================================
+-- SAVED SHIPS
+-- ============================================================
+function flyShip(name, line, args)
+  local input = Trim(args[1] or "")
+  local cmd, rest = input:match("^(%S+)%s*(.*)$")
+  cmd = cmd and cmd:lower() or ""
+
+  if cmd == "save" then
+    local label = Trim(rest)
+    if label == "" then
+      ColourNote("red","","Usage: flyship save <label>")
+      return
+    end
+    savedShips[label:lower()] = {
+      label      = label,
+      name       = shipName,
+      hatch      = hatchCode,
+      enterDirs  = shipEnterDirs,
+      leaveDirs  = shipLeaveDirs,
+      pilotToNav = pilotToNav,
+      navToPilot = navToPilot,
+    }
+    activeShipLabel = label:lower()
+    SetVariable("activeShipLabel", activeShipLabel)
+    ColourNote("yellow","","FlyShip: Saved current ship config as '"..label.."'.")
+
+  elseif cmd == "load" then
+    local label = Trim(rest):lower()
+    if label == "" then
+      ColourNote("red","","Usage: flyship load <label>")
+      return
+    end
+    local s = savedShips[label]
+    if not s then
+      ColourNote("red","","FlyShip: No saved ship '"..label.."'.")
+      return
+    end
+    shipName      = s.name
+    hatchCode     = s.hatch
+    shipEnterDirs = s.enterDirs
+    shipLeaveDirs = s.leaveDirs
+    pilotToNav    = s.pilotToNav
+    navToPilot    = s.navToPilot
+    dirsEntered   = true
+    navEntered    = true
+    shipLoaded    = true
+    activeShipLabel = label
+    SetVariable("activeShipLabel", activeShipLabel)
+    ColourNote("yellow","","FlyShip: Loaded '"..s.label.."' ("..s.name..").")
+
+  elseif cmd == "list" then
+    ColourNote(gray,"","Saved ships:")
+    local any = false
+    for k, s in pairsByKeys(savedShips) do
+      any = true
+      local marker = (k == activeShipLabel) and " *" or ""
+      ColourNote(gray,"","  [",cyan,"",string.format("%-15s", s.label)..marker,gray,"","] ship: ",cyan,"",s.name,gray,""," hatch: ",cyan,"",tostring(s.hatch))
+    end
+    if not any then ColourNote(gray,"","  (none saved)") end
+
+  elseif cmd == "delete" then
+    local label = Trim(rest):lower()
+    if savedShips[label] then
+      savedShips[label] = nil
+      if activeShipLabel == label then activeShipLabel = "" end
+      ColourNote("yellow","","FlyShip: Deleted '"..label.."'.")
+    else
+      ColourNote("red","","FlyShip: No saved ship '"..label.."'.")
+    end
+
+  elseif cmd == "info" then
+    local label = (Trim(rest) ~= "" and Trim(rest):lower()) or activeShipLabel
+    local s = savedShips[label]
+    if not s then
+      ColourNote("red","","FlyShip: No saved ship '"..label.."'.")
+      return
+    end
+    ColourNote(gray,"","Ship: ",cyan,"",s.label)
+    ColourNote(gray,"","  Name:        ",cyan,"",s.name)
+    ColourNote(gray,"","  Hatch:       ",cyan,"",tostring(s.hatch))
+    ColourNote(gray,"","  Enter dirs:  ",cyan,"",s.enterDirs)
+    ColourNote(gray,"","  Leave dirs:  ",cyan,"",s.leaveDirs)
+    ColourNote(gray,"","  Pilot->Nav:  ",cyan,"",s.pilotToNav)
+    ColourNote(gray,"","  Nav->Pilot:  ",cyan,"",s.navToPilot)
+
+  elseif cmd == "setup" then
+    local label = Trim(rest)
+    if label == "" then
+      ColourNote("red","","Usage: flyship setup <label>")
+      return
+    end
+    local name = utils.inputbox("Ship name?", "Ship Name", label, "Courier", 9)
+    if not name then ColourNote("red","","Cancel detected, aborting.") return end
+    local num = utils.inputbox("Hatch code? (0 for none)", "Hatch Code", "0", "Courier", 9)
+    if not num then ColourNote("red","","Cancel detected, aborting.") return end
+    local enterDirs = utils.inputbox("Dirs to cockpit? (Spaces: E U N  Commas: E,U,N  1-Room Ship: none)", "Cockpit Dirs", "", "Courier", 9)
+    if not enterDirs then ColourNote("red","","Cancel detected, aborting.") return end
+    local leaveDirs = utils.inputbox("Dirs to leave ship? (Spaces: S D W  Commas: S,D,W  1-Room Ship: none)", "Leave Dirs", "", "Courier", 9)
+    if not leaveDirs then ColourNote("red","","Cancel detected, aborting.") return end
+    local p2n = utils.inputbox("Dirs from pilot to nav station? (blank if none)", "Pilot to Nav", "", "Courier", 9)
+    if not p2n then ColourNote("red","","Cancel detected, aborting.") return end
+    local n2p = utils.inputbox("Dirs from nav to pilot station? (blank if none)", "Nav to Pilot", "", "Courier", 9)
+    if not n2p then ColourNote("red","","Cancel detected, aborting.") return end
+    savedShips[label:lower()] = {
+      label      = label,
+      name       = name,
+      hatch      = tonumber(num) or 0,
+      enterDirs  = enterDirs,
+      leaveDirs  = leaveDirs,
+      pilotToNav = p2n,
+      navToPilot = n2p,
+    }
+    ColourNote("yellow","","FlyShip: Ship '"..label.."' saved. Use 'flyship load "..label.."' to activate it.")
+
+  else
+    ColourNote("red","","Usage:")
+    ColourNote("red","","  flyship setup <label>   - configure a new ship via prompts and save it")
+    ColourNote("red","","  flyship save <label>    - save current ship config")
+    ColourNote("red","","  flyship load <label>    - load saved ship (persists)")
+    ColourNote("red","","  flyship list            - list saved ships (* = active)")
+    ColourNote("red","","  flyship delete <label>  - delete a saved ship")
+    ColourNote("red","","  flyship info [label]    - show detail (defaults to active)")
+  end
+end
+
+-- ============================================================
+-- DESTINATION REGISTRY
+-- ============================================================
+function flyDest(name, line, args)
+  local input = Trim(args[1] or "")
+  local cmd, rest = input:match("^(%S+)%s*(.*)$")
+  cmd = cmd and cmd:lower() or ""
+
+  if cmd == "add" then
+    -- flyDest add planet <name>
+    -- flydest add sector <name> [speed:<n>]
+    -- flyDest add station <name> <x> <y> <lx> <ly> <lz> [speed:<n>] [land:<code>]
+    local dtype, drest = rest:match("^(%S+)%s*(.*)$")
+    dtype = dtype and dtype:lower() or ""
+    if dtype == "planet" then
+      local dname, params = drest:match("^(%S+)%s*(.*)$")
+      if not dname then ColourNote("red","","Usage: flydest add planet <name> [<sysname>]") return end
+      local sysname = params and (params:match("system:(%S+)") or (params ~= "" and params:match("^(%S+)$")))
+      savedDests[dname:lower()] = { type="planet", system=sysname }
+      ColourNote("yellow","","FlyDest: Registered planet '"..dname.."'"..(sysname and " (system: '"..sysname.."')" or "")..".")
+
+    elseif dtype == "sector" then
+      -- parse: <name> <x> <y>
+      local dname, sx, sy = drest:match("^(%S+)%s+(-?%d+)%s+(-?%d+)%s*$")
+      if not dname then ColourNote("red","","Usage: flydest add sector <name> <x> <y>") return end
+      savedDests[dname:lower()] = { type="sector", sx=tonumber(sx), sy=tonumber(sy) }
+      ColourNote("yellow","","FlyDest: Registered sector '"..dname.."' at '"..sx.." "..sy.."'.")
+
+    elseif dtype == "station" then
+      -- parse: <name> <x> <y> <lx> <ly> <lz>  then prompt for land name, site, speed
+      local dname, sx, sy, lx, ly, lz = drest:match("^(%S+)%s+(-?%d+)%s+(-?%d+)%s+(-?%d+)%s+(-?%d+)%s+(-?%d+)%s*$")
+      if not dname then ColourNote("red","","Usage: flydest add station <name> <x> <y> <lx> <ly> <lz>") return end
+      local landname = utils.inputbox("In-game station name for the land command? (e.g. Crimson Tide, The Roost)", "Station Land Name", dname, "Courier", 9)
+      if not landname then ColourNote("red","","Cancel detected, aborting.") return end
+      local landsite = utils.inputbox("Landing site or hangar? (e.g. hangar) Leave blank if none.", "Landing Site", "", "Courier", 9)
+      if not landsite then ColourNote("red","","Cancel detected, aborting.") return end
+      local speedstr = utils.inputbox("Approach speed? (blank for none)", "Approach Speed", "", "Courier", 9)
+      if not speedstr then ColourNote("red","","Cancel detected, aborting.") return end
+      local speed = (speedstr ~= "" and tonumber(speedstr)) or nil
+      landsite = (landsite ~= "" and landsite) or nil
+      savedDests[dname:lower()] = { type="station", sx=tonumber(sx), sy=tonumber(sy), lx=tonumber(lx), ly=tonumber(ly), lz=tonumber(lz), landname=landname, land=landsite, speed=speed }
+      ColourNote("yellow","","FlyDest: Registered station '"..dname.."' sys:'"..sx.." "..sy.."' exit:"..lx.." "..ly.." "..lz.." landname:'"..landname.."'"..(landsite and " site:"..landsite or "")..(speed and " speed:"..tostring(speed) or "")..".")
+
+    else
+      ColourNote("red","","Usage: flydest add planet|sector|station <name> [options]")
+    end
+
+  elseif cmd == "list" then
+    ColourNote(gray,"","Saved destinations:")
+    local any = false
+    for k, d in pairsByKeys(savedDests) do
+      any = true
+      if d.type == "planet" then
+        ColourNote(gray,"","  [planet ] ",cyan,"",k,gray,"",(d.system and " (system: "..d.system..")" or ""))
+      elseif d.type == "sector" then
+        ColourNote(gray,"","  [sector ] ",cyan,"",k,gray,""," sys:'"..tostring(d.sx).." "..tostring(d.sy).."'")
+      elseif d.type == "station" then
+        ColourNote(gray,"","  [station] ",cyan,"",k,gray,""," ('"..tostring(d.landname or k).."')".. " sys:'"..tostring(d.sx).." "..tostring(d.sy).."' exit:"..tostring(d.lx).." "..tostring(d.ly).." "..tostring(d.lz))
+      end
+    end
+    if not any then ColourNote(gray,"","  (none saved)") end
+
+  elseif cmd == "delete" then
+    local dname = Trim(rest):lower()
+    if savedDests[dname] then
+      savedDests[dname] = nil
+      ColourNote("yellow","","FlyDest: Deleted '"..dname.."'.")
+    else
+      ColourNote("red","","FlyDest: '"..dname.."' not found.")
+    end
+
+  elseif cmd == "info" then
+    local dname = Trim(rest):lower()
+    local d = savedDests[dname]
+    if not d then ColourNote("red","","FlyDest: '"..dname.."' not found.") return end
+    ColourNote(gray,"","Destination: ",cyan,"",dname)
+    ColourNote(gray,"","  Type:        ",cyan,"",d.type)
+    if d.type == "planet" then
+      ColourNote(gray,"","  System:      ",cyan,"",(d.system or "(same as planet name)"))
+    elseif d.type == "sector" then
+      ColourNote(gray,"","  Sys coords:  ",cyan,"",tostring(d.sx).." "..tostring(d.sy))
+    elseif d.type == "station" then
+      ColourNote(gray,"","  Sys coords:  ",cyan,"",tostring(d.sx).." "..tostring(d.sy))
+      ColourNote(gray,"","  Exit coords: ",cyan,"",tostring(d.lx).." "..tostring(d.ly).." "..tostring(d.lz))
+      ColourNote(gray,"","  Land name:   ",cyan,"",(d.landname or "not set"))
+      ColourNote(gray,"","  Land site:   ",cyan,"",(d.land or "not set"))
+      ColourNote(gray,"","  Speed:       ",cyan,"",(d.speed and tostring(d.speed) or "not set"))
+    end
+
+  else
+    ColourNote("red","","Usage:")
+    ColourNote("red","","  flydest add planet <name>")
+    ColourNote("red","","  flydest add sector <name> <x> <y>")
+    ColourNote("red","","  flydest add station <name> <x> <y> <lx> <ly> <lz> [speed:<n>] [land:<code>]")
+    ColourNote("red","","  flydest list")
+    ColourNote("red","","  flydest delete <name>")
+    ColourNote("red","","  flydest info <name>")
+  end
+end
+
+function flyLand(name, line, args)
+  args = utils.split(Trim(args[1]), ",")
+  if args and args[1]:lower() == "list" then -- print list
+    ColourNote(gray,"","LotJFlight landing preference list:")
+    if not landPref then
+      ColourNote(gray,"","  List empty.")
+    else
+      ColourNote(gray,"","  [",darkblue,"","Planet:        ",gray,"","] [",darkblue,"","Landing:            ",gray,"","]")
+      for k, v in pairsByKeys(landPref) do
+        ColourNote(gray,"","  [",cyan,"",string.format("%-15s",k),gray,"","] [",cyan,"",string.format("%-20s",v),gray,"","]")
+      end
+    end
+  elseif args and args[1]:lower() == "clear" then -- clear list
+    landPref = {}
+    ColourNote("yellow","","LotJFlight: Landing preference list cleared.")
+  elseif args and args[1] == "" then -- entered nothing, display options
+    ColourNote("red","","Usage: flyLand list               - display list of landing preferences")
+    ColourNote("red","","       flyLand clear              - clear list of landing preferences")
+    ColourNote("red","","       flyLand <planet>           - delete specific landing preference")
+    ColourNote("red","","       flyLand <planet>,<landing> - save landing preference for given planet")
+  elseif args and #args < 2 then -- single argument, check for entry to erase
+    local found = false
+    for k, v in pairsByKeys(landPref) do
+      if k:lower() == args[1]:lower() then -- found entry, delete it
+        ColourNote("yellow","","LotJFlight: Planet '"..k.."' deleted from landing preference list.")
+        landPref[k] = nil
+        found = true
+      end
+    end
+    if not found then
+      ColourNote("red","","LotJFlight: Planet '"..args[1].."' not found in landing preference list.")
+      return
+    end
+  else -- 2 arguments in planet,landing format
+    landPref[args[1]] = args[2]
+    ColourNote("yellow","","LotJFlight: Landing preference '"..args[2].."' designated for planet '"..args[1].."'.")
+  end
+
+end
+
+function runDirs(dirs)
+  dirs = splitBy(dirs, ",")
+  dirs = splitBy(dirs, " ")
+  dirs = splitBy(dirs, ";")
+  dirs = splitBy(dirs, "|")
+  for i, v in ipairs(dirs) do
+    if v:lower() ~= "none" then
+      Send(v)
+    end
+  end
+end
+
+function splitBy(str, delim)
+  local ret = {}
+  if type(str) == "string" then
+    return utils.split(str, delim)
+  elseif type(str) == "table" then
+    for i, v in ipairs(str) do
+      for k, j in ipairs(utils.split(v, delim)) do
+        ret[#ret+1] = j
+      end
+    end
+    return ret
+  end
+end
+
+function toggleCheckSale(name, line, args)
+  checkSale = not checkSale
+  ColourNote("yellow","","LotJFlight: Checking for sale spacecraft upon leaving ship is "..((checkSale and "ON") or "OFF")..".")
+end
+
+function fighterGrab(name, line, args)
+  assert(args, "Nil value passed to fighterGrab")
+  local squad = hangars[args.hangarname] or {}
+  squad[#squad + 1] = args.fightertype.." '"..args.fightername.."'"
+  hangars[args.hangarname] = squad
+  --tprint(hangars)
+end
+
+function fighterShow(name, line, args, styles)
+  if not args.fightertype or not args.fightername then
+    return
+  end
+  for k, v in pairs(hangars) do -- scroll through hangars
+    for i, j in ipairs(v) do -- scroll through every saved squad ship
+      if args.fightertype.." '"..args.fightername.."'" == j then
+        DeleteLines(1)
+        for a, b in pairs(styles) do
+          ColourTell (RGBColourToName(b.textcolour), RGBColourToName(b.backcolour), b.text) 
+        end 
+        ColourNote("yellow","","->","gray","","[","red","",k,"gray","","]")
+      end
+    end
+  end
+end
+
+function fighterClear()
+  hangars = {}
+  Note("Squadron information cleared.")
+end
+  
+function reenterCheck()
+  if reentership then
+    enterShip()
+  end
+end
+
+function toggleReenter(name, line, args)
+  if not args or args[1] == "" then -- entered nothing
+    reentership = not reentership
+  elseif string.lower(args[1]) == "on" then
+    reentership = true
+  elseif string.lower(args[1]) == "off" then
+    reentership = false
+  end
+  ColourNote("yellow","","LotJFlight: Will "..((reentership and "") or "not ").."re-enter ship upon arrival.")
+end
+
+function flyClear()
+	shipName = ""
+	hatchCode = -1
+	shipEnterDirs = ""
+	shipLeaveDirs = ""
+  pilotToNav = ""
+  navToPilot = ""
+	planetName = ""
+	lastPlanet = ""
+	autoFly = false
+	landingSites = {}
+	landingSiteNum = 0
+	landgrabbing = false
+	reentership = false
+  checkSale = false
+  dirsEntered = false
+  navEntered = false
+  shipLoaded = false
+  activeShipLabel = ""
+  hyperCompleted = false
+	hypertries = 0
+  routeQueue = {}
+  Note("Fly variables cleared.")
+	toggleFlyOff()
+end
+
+function endFlight()
+  if shipLeaveDirs and shipLeaveDirs ~= "" then
+    runDirs(shipLeaveDirs)
+  end
+  Send("openhatch")
+  Send("leaveship")
+  Send("closehatch '"..shipName.."'")
+  Send("refuel '" .. shipName .. "' full")
+  if checkSale then
+    Send("ships sale")
+  end
+  landingSites = {}
+  lastPlanet = planetName
+  -- advance route queue if there are more hops
+  if #routeQueue > 0 then
+    local nextPlanet = table.remove(routeQueue, 1)
+    ColourNote("yellow","","FlyRoute: Hop complete. Next destination: '"..nextPlanet.."' ("..#routeQueue.." hop"..(#routeQueue == 1 and "" or "s").." remaining after this).")
+    DoAfterSpecial(3, 'startNextHop("'..nextPlanet..'")', sendto.script)
+  else
+    if reentership then -- if we are reentering ship, delay toggle off
+      DoAfterSpecial(10, 'toggleFlyOff()', sendto.script)
+    end
+  end
+end
+
+function startNextHop(nextPlanet)
+  -- called after landing, need to board and launch
+  enterShip()
+  toCockpit()
+  doLaunchSequence(nextPlanet)
+end
+
+function startNextHopInFlight(nextPlanet)
+  -- called from a sector waypoint, already in the cockpit
+  planetName = nextPlanet
+  local info = resolveDestType(nextPlanet)
+  hyperCompleted = false
+  Note("Flying to: '" .. planetName .. "' [" .. info.type .. "]")
+  if info.type == "sector" then
+    ColourNote("yellow","","Destination is a sector waypoint - will jump onward after arriving.")
+  elseif info.type == "station" then
+    ColourNote("yellow","","Destination is a station. Sys coords: '"..(info.sx and info.sx.." "..info.sy or "?").."'.")
+  end
+  toggleFlyOn()
+  Execute("calc '" .. (info.sx and info.sx.." "..info.sy or nextPlanet) .. "'" .. (info.lx and " "..info.lx.." "..info.ly.." "..info.lz or ""))
+end
+
+coords = {-50000, 0, 50000}
+
+function waitHyper()
+  hypertries = hypertries + 1
+  if hypertries >= 20 then
+    hypertries = 0
+    Send("course "..coords[math.random(3)].." "..coords[math.random(3)].." "..coords[math.random(3)])
+  end
+  DoAfter(10, "hyper")
+end
+
+function landing()
+	Send("shields on")
+	Send("autopilot on")
+end	
+
+function endLandGrab()
+  landingSiteNum = 0
+	if (landgrabbing == false) then
+		landgrabbing = true
+		Note("Grabbing landing sites...")
+	else
+		landgrabbing = false
+		EnableTriggerGroup("landGrab", false)
+    local landing = landPref[planetName:lower()]
+    if landing and tonumber(landing) then -- pref is a number
+      if tonumber(landing) > 0 then -- landing number given
+        landArg(tonumber(landing))
+      else  -- 0 is auto landing
+        landNext()
+      end
+    elseif landing then -- pref is a word
+      if landing:lower() == "auto" or landing:lower() == "0" then -- auto landing
+        landNext()
+      else -- preference is string match
+        local found = false
+        for i=0, #landingSites, 1 do
+          if landingSites[i] and string.find(landingSites[i]:lower(), landing:lower(), 0, true) then -- pref found
+            found = true
+            landArg(i)
+            return
+          end
+        end
+        if not found then
+          ColourNote("red","","Landing preference '"..landing.."' not found in planet's landing pad list.")
+        end
+      end
+    else -- no landing pref, use automatic
+      landNext()
+    end
+	end
+end
+
+function landNext()
+	landingSiteNum = landingSiteNum + 1
+	landArg(landingSiteNum)
+end
+
+function landArg(siteNum)
+	if (siteNum > #landingSites) then
+		Note("Error in auto landing sequence, aborting...")
+		toggleFlyOff()
+		return
+	end
+  -- make sure the landing site has a space in it
+  if (string.match(landingSites[siteNum], " ")) then
+    -- if it's got a space in the name, use only the first word to land
+	  Send("land '" .. planetName .. "' " .. utils.split(landingSites[siteNum], " ")[1])
+  else
+    Send("land '" .. planetName .."' " .. landingSites[siteNum])
+  end
+end
+
+function landGrab(name, list, args)
+	landingSites[#landingSites + 1] = Trim(args[1])
+end
+
+function startLandGrab(name, list, args)
+	EnableTriggerGroup("landGrab", true)
+end
+
+function doLand()
+  hyperCompleted = true
+  Send("land '" .. planetName .. "'")
+end
+
+
+function coursePlanet()
+  hyperCompleted = true
+  local info = resolveDestType(planetName)
+  if info.type == "sector" then
+    -- empty sector, nothing to orbit - advance route immediately
+    ColourNote("yellow","","FlyRoute: Sector waypoint '"..planetName.."' reached. Advancing route...")
+    landingSites = {}
+    lastPlanet = planetName
+    if #routeQueue > 0 then
+      local nextDest = table.remove(routeQueue, 1)
+      ColourNote("yellow","","FlyRoute: Next destination: '"..nextDest.."' ("..(#routeQueue).." hop"..(#routeQueue==1 and "" or "s").." remaining after this).")
+      DoAfterSpecial(2, 'startNextHopInFlight("'..nextDest..'")', sendto.script)
+    else
+      ColourNote("yellow","","FlyRoute: Route complete.")
+      toggleFlyOff()
+    end
+  elseif info.type == "station" then
+    -- no orbit, already at approach coords - set speed and dock
+    ColourNote("yellow","","Station '"..planetName.."' reached. Docking...")
+    if info.speed then Send("speed " .. info.speed) end
+    local lname = info.landname or planetName
+    if info.land then
+      Send("land '" .. lname .. "' " .. info.land)
+    else
+      Send("land '" .. lname .. "'")
+    end
+  else
+    Send("course '" .. planetName .. "'")
+  end
+end
+
+function calcEntered()
+  if navToPilot and navToPilot ~= "" then
+    runDirs(navToPilot)
+    Send("pilot")
+  end
+end
+
+function calcDone()
+  hypertries = 1
+	Send("hyper")
+end
+
+function calcPlanet(name, list, args)
+  if (planetName == "") then
+    planetName = utils.inputbox("Planet to fly to?", "Planet", "planet", "Courier", 9)
+  end
+  if not planetName then
+    ColourNote("red","","Cancel detected, aborting.")
+    return
+  end
+  if pilotToNav and pilotToNav ~= "" then
+    runDirs(pilotToNav)
+  end
+  local info = resolveDestType(planetName)
+  if info.type == "sector" then
+    Execute("calc '" .. info.sx .. " " .. info.sy .. "'")
+  elseif info.type == "station" then
+    Execute("calc '" .. info.sx .. " " .. info.sy .. "' " .. info.lx .. " " .. info.ly .. " " .. info.lz)
+  elseif info.system then
+    Execute("calc " .. info.system)
+  else
+    Execute("calc " .. planetName)
+  end
+end		
+
+function flightStatus(name, list, args)
+  ColourNote(gray,"","LotJFlight status: ",cyan,"",((autoFly and "Enabled") or "Disabled"))
+  local shipLabel = (activeShipLabel ~= "" and " ('"..activeShipLabel.."')") or ""
+  ColourNote(gray,"","[",cyan,"","Ship: "..(shipName or "not set")..shipLabel,gray,"","] [",cyan,"","Hatch: "..(hatchCode ~= -1 and tostring(hatchCode) or "not set"),gray,"","]")
+  ColourNote(gray,"","[",cyan,"","Flying from: "..((lastPlanet and lastPlanet~="" and lastPlanet) or "Unknown"),gray,"","]")
+  local destInfo = planetName and planetName~="" and resolveDestType(planetName)
+  ColourNote(gray,"","[",cyan,"","Flying to: "..((planetName and planetName~="" and planetName) or "Unknown")..((destInfo and " ["..destInfo.type.."]") or ""),gray,"","]")
+  local landing = planetName and planetName~="" and landPref[planetName:lower()]
+  ColourNote(gray,"","[",cyan,"","Landing preference: "..((landing and landing) or "none stored, using automatic"),gray,"","]")
+  ColourNote(gray,"","[",cyan,"","Will "..((reentership and "") or "not ").."re-enter ship upon arrival",gray,"","]")
+  ColourNote(gray,"","[",cyan,"","Checking for sale spacecraft upon leaving ship is "..((checkSale and "ON") or "OFF"),gray,"","]")
+  if #routeQueue > 0 then
+    ColourNote(gray,"","Route queue ("..#routeQueue.." hop"..(#routeQueue == 1 and "" or "s").." remaining):")
+    for i, p in ipairs(routeQueue) do
+      local info = resolveDestType(p)
+      ColourNote(gray,"","  "..i..". ",cyan,"",p,gray,""," ["..info.type.."]")
+    end
+  else
+    ColourNote(gray,"","[",cyan,"","No multi-hop route queued",gray,"","]")
+  end
+end
+
+function finishFlight(name, list, args)
+	if (args[1] ~= "") then
+		planetName = Trim(args[1])
+		Note("Planet name: '" .. planetName .. "'")
+	end
+	toggleFlyOn()
+	if (shipName == "" or not shipName) then
+		shipName = utils.inputbox("What ship are you in?", "Ship name", "", "Courier", 9)
+    if not shipName then
+      ColourNote("red","","Cancel detected, aborting.")
+      return
+    end
+	end
+  if not navEntered and (pilotToNav and pilotToNav == "") then
+    pilotToNav = utils.inputbox("Dirs from pilot to nav station?", "Pilot To Nav", "", "Courier", 9)
+  end
+  if not navEntered and (navToPilot and navToPilot == "") then
+    navToPilot = utils.inputbox("Dirs from nav to pilot station?", "Nav To Pilot", "", "Courier", 9)
+    navEntered = true
+  end
+	if not dirsEntered and (shipEnterDirs and shipEnterDirs == "") then
+		shipEnterDirs = utils.inputbox("Dirs to cockpit?\nFormat options:\nSpaces: E U N\nCommas: E,U,N\nSemi-colons: E;U;N\n1-Room Ship: none", "Cockpit", "", "Courier", 9)
+	end
+	if not dirsEntered and (shipLeaveDirs and shipLeaveDirs == "") then
+		shipLeaveDirs = utils.inputbox("Dirs to leave ship?\nFormat options:\nSpaces: S D W\nCommas: S,D,W\nSemi-colons: S;D;W\n1-Room Ship: none", "Exit", "", "Courier", 9)
+    dirsEntered = true
+	end
+	if landPref[planetName:lower()] then
+    ColourNote("yellow","","Using saved landing preference '"..landPref[planetName:lower()].."'.")
+  else
+    ColourNote("red","","No landing preference saved, using automatic landing.")
+	end
+end
+
+function beginRoute(name, list, args)
+  local input = Trim(args[1] or "")
+  if input == "" then
+    ColourNote("red","","Usage: flyroute <planet1> <planet2> ...  (space or comma separated)")
+    return
+  end
+  -- split on commas or spaces, filter blanks
+  local planets = {}
+  for _, p in ipairs(utils.split(input, ",")) do
+    for _, q in ipairs(utils.split(Trim(p), " ")) do
+      q = Trim(q)
+      if q ~= "" then
+        planets[#planets + 1] = q
+      end
+    end
+  end
+  if #planets < 1 then
+    ColourNote("red","","FlyRoute: No valid planet names found.")
+    return
+  end
+  -- first destination goes into planetName now; rest queue up
+  routeQueue = {}
+  for i = 2, #planets do
+    routeQueue[#routeQueue + 1] = planets[i]
+  end
+  -- print the planned route
+  ColourNote("yellow","","FlyRoute: Planned route ("..#planets.." hop"..(#planets == 1 and "" or "s").."):")
+  for i, p in ipairs(planets) do
+    local info = resolveDestType(p)
+    ColourNote(gray,"","  "..i..". ",cyan,"",p,gray,""," ["..info.type.."]")
+  end
+  -- kick off first hop
+  enterShip()
+  toCockpit()
+  doLaunchSequence(planets[1])
+end
+
+function beginFlight(name, list, args)
+  local dest
+  if args[1] ~= "" then
+    dest = Trim(args[1])
+  else
+    dest = utils.inputbox("Enter destination name to fly to:", "Destination", "Planet", "Courier", 9)
+    if not dest then
+      ColourNote("red","","Cancel detected, aborting.")
+      return
+    end
+  end
+  enterShip()
+  toCockpit()
+  doLaunchSequence(dest)
+end
+
+function enterShip(name, list, args)
+  if not shipLoaded then
+    if (shipName == "" or not shipName) then
+      shipName = utils.inputbox("Ship to be flown?", "Shipname", "shipname", "Courier", 9)
+      if not shipName then
+        ColourNote("red","","Cancel detected, aborting.")
+        return
+      end
+    end
+    if (hatchCode == -1) then
+      local num = utils.inputbox("Hatch code? (0 for none)", "Hatchcode", "0", "Courier", 9)
+      if not num then
+        ColourNote("red","","Cancel detected, aborting.")
+        return
+      end
+      hatchCode = tonumber(num)
+    end
+  end
+  Send("refuel '" .. shipName .. "' full")
+  if (hatchCode < 1) then
+    Send("openhatch '" .. shipName .. "'")
+  else
+    Send("openhatch '" .. shipName .. "' " .. hatchCode)
+  end
+  Send("enter '" .. shipName .. "'")
+  Send("closehatch")
+end
+
+function toCockpit(name, list, args)
+  if not shipLoaded then
+    if not dirsEntered and (shipEnterDirs and shipEnterDirs == "") then
+      shipEnterDirs = utils.inputbox("Dirs to cockpit? (Spaces: E U N  Commas: E,U,N  Semi-colons: E;U;N  1-Room Ship: none)", "Cockpit", "", "Courier", 9)
+    end
+    if not dirsEntered and (shipLeaveDirs and shipLeaveDirs == "") then
+      shipLeaveDirs = utils.inputbox("Dirs to leave ship? (Spaces: S D W  Commas: S,D,W  Semi-colons: S;D;W  1-Room Ship: none)", "Exit", "", "Courier", 9)
+      dirsEntered = true
+    end
+    if not navEntered and (pilotToNav and pilotToNav == "") then
+      pilotToNav = utils.inputbox("Dirs from pilot to nav station?", "Pilot To Nav", "", "Courier", 9)
+    end
+    if not navEntered and (navToPilot and navToPilot == "") then
+      navToPilot = utils.inputbox("Dirs from nav to pilot station?", "Nav To Pilot", "", "Courier", 9)
+      navEntered = true
+    end
+  end
+  if shipEnterDirs and shipEnterDirs ~= "" then
+    runDirs(shipEnterDirs)
+  end
+end
+function toggleFlyOn()
+	autoFly = true
+	EnableTriggerGroup("Flight", true)
+	Note("Auto Flight activated.")
+end
+
+function toggleFlyOff()
+	autoFly = false
+	EnableTriggerGroup("Flight", false)
+	Note("Auto Flight deactivated.")
+end
+
+function flyAuto(name, line, args)
+   if (args[1] == "on") then
+      toggleFlyOn()
+   else
+      if (args[1] == "off") then
+         toggleFlyOff()
+      else
+         if(autoFly == true) then
+            toggleFlyOff()
+         else
+            toggleFlyOn()
+         end
+      end
+   end
+end
+
+function flightHelp()
+  local W = 36
+  local function hr()
+    ColourNote(gray,"",string.rep("-", 60))
+  end
+  local function cmd(command, desc)
+    local pad = string.rep(" ", math.max(1, W - #command))
+    ColourNote(cyan,"","  "..command..pad,gray,"",desc)
+  end
+  local function hdr(title)
+    ColourNote("yellow","","  "..title)
+  end
+  hr()
+  ColourNote("yellow","","  LotJFlight v"..GetPluginInfo(GetPluginID(),19).." -- Help")
+  hr()
+  hdr("Flight")
+  cmd("flyto <dest>",                "Fly to a planet, sector, or station")
+  cmd("flyto <d1> <d2> ...",         "Multi-hop route (space or comma separated)")
+  cmd("flyfinish <dest>",            "Resume an in-progress flight")
+  cmd("flystatus",                   "Show current flight status and route queue")
+  cmd("flyauto on/off",              "Enable or disable flight automation")
+  cmd("flyclear",                    "Clear all flight state")
+  cmd("flyreenter on/off",           "Auto re-enter ship after landing")
+  cmd("flychecksale",                "Toggle checking for sale ships after landing")
+  cmd("flyhelp",                     "Show this help")
+  hr()
+  hdr("Ship Management")
+  cmd("flyship setup <label>",       "Set up a new ship via prompts and save it")
+  cmd("flyship save <label>",        "Save current ship config under a label")
+  cmd("flyship load <label>",        "Load a saved ship (persists until changed)")
+  cmd("flyship list",                "List all saved ships (* = active)")
+  cmd("flyship info [label]",        "Show detail for a ship (defaults to active)")
+  cmd("flyship delete <label>",      "Delete a saved ship")
+  hr()
+  hdr("Destination Registry")
+  cmd("flydest add planet <n> [sys]",  "Register a planet (sys if system name differs)")
+  cmd("flydest add sector <n> <x> <y>","Register a sector waypoint by system coords")
+  cmd("flydest add station <n> ...",   "Register a station (prompts for details)")
+  cmd("flydest list",                  "List all saved destinations")
+  cmd("flydest info <name>",           "Show full detail for a destination")
+  cmd("flydest delete <name>",         "Delete a saved destination")
+  hr()
+  hdr("Landing Preferences")
+  cmd("flyland <planet>,<landing>",  "Save a landing site preference for a planet")
+  cmd("flyland <planet>",            "Delete landing preference for a planet")
+  cmd("flyland list",                "List all saved landing preferences")
+  cmd("flyland clear",               "Clear all landing preferences")
+  hr()
+end
+
+function OnPluginSaveState()
+  SetVariable("landPref",    (landPref    and serialize.save("landPref"))    or "")
+  SetVariable("savedShips",  (savedShips  and serialize.save("savedShips"))  or "")
+  SetVariable("savedDests",  (savedDests  and serialize.save("savedDests"))  or "")
+end
+
+require "checkplugin"
+function OnPluginListChanged()
+	do_plugin_check_now ("b2c06b3dcc775c0ede861316", "LotJCalc") -- check we have LotJCalc Plugin
+end
+
+
+  ]]> 
+  </script>
+ <!--   Plugin help    -->
+  <aliases>
+  <alias script="OnHelp" match="LotJFlight:help" enabled="y" /> 
+  </aliases>
+ <script>
+ <![CDATA[ function OnHelp ()
+  world.Note (world.GetPluginInfo (world.GetPluginID (), 3))
+end
+
+  ]]> 
+  </script>
+  </muclient>
+  
+  

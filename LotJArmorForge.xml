@@ -1,0 +1,1003 @@
+<?xml version="1.0" encoding="iso-8859-1" ?>
+<!DOCTYPE muclient>
+<muclient>
+<plugin name="LotJArmorForge" author="Tabain" id="b6b80ac22508c1b65b6f551f" language="Lua" purpose="Automates crafting armor with underlay rating checks" save_state="y" requires="4.40" version="1.0">
+<description trim="y">
+<![CDATA[
+LotJ Armor Forge
+================
+Automates crafting a single, preset piece of armor from start to finish:
+  1. Grab materials.
+  2. makearmor <material> <wearloc> <cover> <desc>
+  3. enhancearmor 'desc' bacta
+  4. exam 'desc' and read off the HP rating.
+     - Below threshold: discard the armor and start over.
+     - At or above threshold: enhancearmor 'desc' <coating> (chosen by wearloc),
+       then repeatedly makearmor 'desc' until it is finished.
+  5. Deposit the finished piece, then repeat from step 1 until batchsize
+     good pieces have been made in total, then stop.
+
+The description is wrapped in single quotes to refer back to the item
+(no separate keyword needed), e.g. enhancearmor 'a black suit of armor' bacta.
+If the description includes LotJ colour codes, those are stripped for this
+reference so the mud always sees plain text; the creation command still
+uses the description as you typed it, colour codes included.
+
+--- SETUP COMMANDS ---
+
+forge setup
+  Walks you through a quick setup wizard (popup prompts) for the core
+  fields, in order: material, wear location (body/head), cover (yes/no),
+  description, threshold, and batch size. The underlay is fixed to bacta
+  and is not part of the wizard. Fetch/put/discard commands and coating
+  choices are set separately with the commands below.
+
+forge setmaterial <keyword>
+  Material to build with. Example: forge setmaterial rethin
+
+forge setwearloc <about|head|...>
+  Wear location passed to makearmor. Also used to pick the coating.
+  Example: forge setwearloc about
+
+forge setcover <cover|nocover>
+  Cover option passed to makearmor.
+
+forge setdesc <description text>
+  Description text passed to makearmor when creating the item. This is
+  also used (wrapped in single quotes, with colour codes stripped) to
+  refer to the item afterward for enhancearmor, exam, and makearmor
+  <keyword> stitching, so it must be unique enough for the mud to
+  identify the one item. Colour codes are fine here for the creation
+  itself; they're just left out of the reference.
+  Example: forge setdesc a black suit of armor
+
+forge setthreshold <number>
+  Minimum HP rating (the last "Affects hp by X" line from exam) required
+  to keep the armor. Below this, it gets discarded and remade.
+
+forge setcoating <wearloc> <keyword>
+  Sets which coating to use for a given wearloc. Defaults:
+    about -> ablative
+    head  -> plating
+  Example: forge setcoating about ablative
+
+forge setget <commands>
+  Command(s) to run to fetch materials before each attempt.
+  Use | to separate multiple commands.
+  Example: forge setget get fabric crate|get durasteel crate
+
+forge setput <command>
+  Command to run to deposit each finished armor as soon as it's done.
+  Use %s where the keyword should be inserted; if omitted, it just runs
+  as-is. Use | to separate multiple commands.
+  Example: forge setput put %s crate
+
+forge setdiscard <command>
+  Command used to get rid of a below-threshold armor. Use %s where the
+  keyword should be inserted; if omitted, the keyword is appended at the end.
+  Example: forge setdiscard junk %s
+
+forge setbatch <number>
+  How many finished armors to make in total. Each one is deposited as
+  soon as it's finished; automation stops once this many are done.
+  Default: 1
+
+forge setbot <on|off>
+  If off (default), the plugin never touches the bot flag - you're
+  responsible for staying legal and monitoring per HELP BOTTING. If on,
+  it sends 'bot start' when you start automation, tracks AFK state, and
+  automatically sends 'afk'/'bot start' and resumes the current step
+  when it sees "You may now bot again." after a botting cooldown.
+
+--- RUN COMMANDS ---
+
+forge start
+  Begin automated crafting.
+
+forge stop
+  Stop automation after the current step. Progress is kept so you can
+  pick back up with 'forge resume'.
+
+forge resume
+  Resume automation at the step it was stopped or interrupted on
+  (creating, underlay, examining, coating, or stitching), without
+  re-fetching materials or restarting the current piece from scratch.
+
+forge status
+  Show current settings and progress.
+
+forge verbose
+  Toggle automated status messages on or off.
+
+forge help
+  Show this help text.
+]]>
+</description>
+</plugin>
+
+<include name="constants.lua" />
+
+<triggers>
+  <!-- Creation -->
+  <trigger name="AF_CreateBegin"
+           script="onCreateBegin"
+           match="^You take the (.*) and begin creating some new (.*) armor\.$"
+           regexp="y"
+           enabled="n"
+           group="AFCreate"
+           sequence="100" />
+  <trigger name="AF_Created"
+           script="onArmorCreated"
+           match="^You create your new piece of (.*) armor: (.*)$"
+           regexp="y"
+           enabled="n"
+           group="AFCreate"
+           sequence="100" />
+
+  <!-- Underlay stage -->
+  <trigger name="AF_UnderlayDone"
+           script="onUnderlayAttemptDone"
+           match="^You finish adding your underlay to the armor\.$"
+           regexp="y"
+           enabled="n"
+           group="AFUnderlay"
+           sequence="100" />
+  <trigger name="AF_UnderlayFailed"
+           script="onUnderlayAttemptDone"
+           match="^You hold up the enhanced armor only to find that you failed\.$"
+           regexp="y"
+           enabled="n"
+           group="AFUnderlay"
+           sequence="100" />
+  <trigger name="AF_UnderlayAlready"
+           script="onUnderlayAttemptDone"
+           match="^This armor already has (.*)!$"
+           regexp="y"
+           enabled="n"
+           group="AFUnderlay"
+           sequence="100" />
+  <trigger name="AF_UnderlayBadItem"
+           script="onCraftError"
+           match="^Thats not a piece of armor!$"
+           regexp="y"
+           enabled="n"
+           group="AFUnderlay"
+           sequence="100" />
+  <trigger name="AF_UnderlayBadOverlay"
+           script="onCraftError"
+           match="^Thats not the right kind of item\.$"
+           regexp="y"
+           enabled="n"
+           group="AFUnderlay"
+           sequence="100" />
+  <trigger name="AF_UnderlayMissingItem"
+           script="onCraftError"
+           match="^You don't have an item like that\.$"
+           regexp="y"
+           enabled="n"
+           group="AFUnderlay"
+           sequence="100" />
+
+  <!-- Exam capture (only enabled during the exam step) -->
+  <trigger name="AF_ExamStart"
+           script="onExamStart"
+           match="^This is (.*)\.$"
+           regexp="y"
+           enabled="n"
+           group="AFExamine"
+           keep_evaluating="y"
+           sequence="100" />
+  <trigger name="AF_ExamAffects"
+           script="onExamAffects"
+           match="^Affects (.*) by (.*?)\.?$"
+           regexp="y"
+           enabled="n"
+           group="AFExamine"
+           keep_evaluating="y"
+           sequence="100" />
+  <trigger name="AF_ExamStop"
+           script="onExamStop"
+           match="^$"
+           regexp="y"
+           enabled="n"
+           group="AFExamine"
+           sequence="100" />
+
+  <!-- Coating stage -->
+  <trigger name="AF_CoatingDone"
+           script="onCoatingDone"
+           match="^You finish adding your coating to the armor\.$"
+           regexp="y"
+           enabled="n"
+           group="AFCoating"
+           sequence="100" />
+  <trigger name="AF_CoatingFailed"
+           script="onCoatingDone"
+           match="^You hold up the enhanced armor only to find that you failed\.$"
+           regexp="y"
+           enabled="n"
+           group="AFCoating"
+           sequence="100" />
+  <trigger name="AF_CoatingAlready"
+           script="onCoatingDone"
+           match="^This armor already has (.*)!$"
+           regexp="y"
+           enabled="n"
+           group="AFCoating"
+           sequence="100" />
+
+  <!-- Stitching stage -->
+  <trigger name="AF_StitchProgress"
+           script="onStitchProgress"
+           match="^You finish working on (.*)\.$"
+           regexp="y"
+           enabled="n"
+           group="AFStitch"
+           sequence="100" />
+  <trigger name="AF_StitchComplete"
+           script="onArmorFinished"
+           match="^You hold up your finished piece of (.*) armor!$"
+           regexp="y"
+           enabled="n"
+           group="AFStitch"
+           sequence="100" />
+
+  <!-- Bot flag / AFK cooldown -->
+  <trigger name="AF_AfkOn"
+           script="onAfkOn"
+           match="^You are now afk\.$"
+           regexp="y"
+           enabled="n"
+           group="AFBot"
+           sequence="100" />
+  <trigger name="AF_AfkOff"
+           script="onAfkOff"
+           match="^You are no longer afk\.$"
+           regexp="y"
+           enabled="n"
+           group="AFBot"
+           sequence="100" />
+  <trigger name="AF_BotResume"
+           script="onBotResume"
+           match="^You may now bot again\.$"
+           regexp="y"
+           enabled="n"
+           group="AFBot"
+           sequence="100" />
+</triggers>
+
+<timers>
+  <timer name="AFQueueTick"
+         script="afTick"
+         second="0.4"
+         enabled="n" />
+</timers>
+
+<aliases>
+  <alias name="ArmorForgeCmd"
+         script="armorForgeCommand"
+         match="^forge(?:\s+(.+))?$"
+         enabled="y"
+         regexp="y"
+         ignore_case="y"
+         sequence="100" />
+</aliases>
+
+<script>
+<![CDATA[
+
+-- ============================================================
+--  Fixed settings (no longer user-configurable)
+-- ============================================================
+local FIXED_UNDERLAY = "bacta"
+
+-- ============================================================
+--  Persistent settings (saved between sessions)
+-- ============================================================
+cfg = {
+  material     = GetVariable("af_material")     or "",
+  wearloc      = GetVariable("af_wearloc")      or "",
+  cover        = GetVariable("af_cover")        or "",
+  desc         = GetVariable("af_desc")         or "",
+  threshold    = tonumber(GetVariable("af_threshold")) or 0,
+  getCmd       = GetVariable("af_getCmd")       or "",
+  putCmd       = GetVariable("af_putCmd")       or "",
+  discardCmd   = GetVariable("af_discardCmd")   or "junk %s",
+  batchSize    = tonumber(GetVariable("af_batchSize")) or 1,
+  useBot       = (GetVariable("af_useBot") == "true"),    -- default off: don't touch the bot flag
+  verbose      = (GetVariable("af_verbose") ~= "false"),
+  coatingMap   = nil,  -- filled in below
+}
+
+local function coatingMapFromString(str)
+  local map = {}
+  if str and str ~= "" then
+    for pair in str:gmatch("[^|]+") do
+      local w, c = pair:match("^(.-):(.*)$")
+      if w and c and w ~= "" and c ~= "" then
+        map[w] = c
+      end
+    end
+  end
+  return map
+end
+
+local function coatingMapToString(map)
+  local parts = {}
+  for w, c in pairs(map) do
+    parts[#parts + 1] = w .. ":" .. c
+  end
+  return table.concat(parts, "|")
+end
+
+do
+  local stored = GetVariable("af_coatingMap")
+  if stored and stored ~= "" then
+    cfg.coatingMap = coatingMapFromString(stored)
+  else
+    cfg.coatingMap = { about = "ablative", head = "plating" }
+  end
+end
+
+-- ============================================================
+--  Runtime state
+-- ============================================================
+local running      = false
+local state        = "idle"   -- idle, creating, underlay, examining, coating, stitching, discarding
+local keeperCount  = 0        -- finished good armors this batch
+local totalKept    = 0        -- finished good armors this whole session
+local discardCount = 0        -- discarded armors this session
+local attemptCount = 0        -- total attempts this session
+local examHp       = nil
+local examStarted  = false    -- true once the real 'This is ...' exam line has been seen
+local isAfk        = false    -- tracked for the bot-flag AFK cooldown recovery
+
+-- ============================================================
+--  Helpers
+-- ============================================================
+
+local function cfgSave()
+  SetVariable("af_material",    cfg.material)
+  SetVariable("af_wearloc",     cfg.wearloc)
+  SetVariable("af_cover",       cfg.cover)
+  SetVariable("af_desc",        cfg.desc)
+  SetVariable("af_threshold",   tostring(cfg.threshold))
+  SetVariable("af_getCmd",      cfg.getCmd)
+  SetVariable("af_putCmd",      cfg.putCmd)
+  SetVariable("af_discardCmd",  cfg.discardCmd)
+  SetVariable("af_batchSize",   tostring(cfg.batchSize))
+  SetVariable("af_useBot",      tostring(cfg.useBot))
+  SetVariable("af_verbose",     tostring(cfg.verbose))
+  SetVariable("af_coatingMap",  coatingMapToString(cfg.coatingMap))
+end
+
+local function info(msg)
+  if cfg.verbose then
+    ColourNote("cyan", "", "[ArmorForge] " .. tostring(msg))
+  end
+end
+
+local function warn(msg)
+  ColourNote("orange", "", "[ArmorForge] " .. tostring(msg))
+end
+
+local function getCoatingFor(wearloc)
+  return cfg.coatingMap[wearloc]
+end
+
+-- LotJ colour codes: &X letter codes, &### numeric xterm codes, and
+-- &#rrggbb 24-bit hex codes. lotj_colors.lua's strip_colours has a known
+-- broken {3} quantifier, so this strips them manually instead.
+local function stripColorCodes(s)
+  if not s then return s end
+  s = s:gsub("&#%x%x%x%x%x%x", "")
+  s = s:gsub("&%d%d%d", "")
+  s = s:gsub("&%a", "")
+  return s
+end
+
+-- The item is referred to after creation by wrapping its plaintext
+-- description (colour codes stripped) in single quotes, e.g.
+-- enhancearmor 'a black suit of armor' bacta, instead of a separate
+-- stored keyword. The creation command itself still uses cfg.desc as-is,
+-- colour codes included, so the item's actual restring keeps its colour.
+local function refKeyword()
+  return "'" .. stripColorCodes(cfg.desc) .. "'"
+end
+
+-- ============================================================
+--  Command queue + tick timer (used for the material-fetch step)
+-- ============================================================
+
+local cmdQueue = {}
+
+local function queueSend(cmd)
+  cmdQueue[#cmdQueue + 1] = { type = "send", cmd = cmd }
+end
+
+local function queueCall(fn)
+  cmdQueue[#cmdQueue + 1] = { type = "call", fn = fn }
+end
+
+local function queueMulti(cmdStr)
+  if not cmdStr or cmdStr == "" then return end
+  for c in cmdStr:gmatch("[^|]+") do
+    queueSend(Trim(c))
+  end
+end
+
+function afTick(name)
+  if #cmdQueue == 0 then
+    EnableTimer("AFQueueTick", false)
+    return
+  end
+  local entry = table.remove(cmdQueue, 1)
+  if entry.type == "send" then
+    Send(entry.cmd)
+  elseif entry.type == "call" then
+    entry.fn()
+  end
+end
+
+local function startQueue()
+  EnableTimer("AFQueueTick", true)
+end
+
+-- ============================================================
+--  Core crafting logic
+-- ============================================================
+
+function stopAutomation()
+  running = false
+  -- state is deliberately left as-is so 'forge resume' can pick up
+  -- at the step automation was on. 'forge start' always resets it.
+  cmdQueue = {}
+  EnableTimer("AFQueueTick", false)
+  EnableTriggerGroup("AFCreate", false)
+  EnableTriggerGroup("AFUnderlay", false)
+  EnableTriggerGroup("AFExamine", false)
+  EnableTriggerGroup("AFCoating", false)
+  EnableTriggerGroup("AFStitch", false)
+  EnableTriggerGroup("AFBot", false)
+end
+
+function craftArmor()
+  if not running then return end
+  state = "creating"
+  Send(string.format("makearmor %s %s %s %s", cfg.material, cfg.wearloc, cfg.cover, cfg.desc))
+end
+
+function startAttempt()
+  if not running then return end
+  attemptCount = attemptCount + 1
+  info("Fetching materials...")
+  queueMulti(cfg.getCmd)
+  queueCall(craftArmor)
+  startQueue()
+end
+
+function onCreateBegin(name, line, args)
+  if not running or state ~= "creating" then return end
+  info(string.format("Crafting %s (%s armor) in progress...", tostring(args[1]), tostring(args[2])))
+end
+
+function onArmorCreated(name, line, args)
+  if not running or state ~= "creating" then return end
+  info(string.format("Armor created: %s armor - %s", tostring(args[1]), tostring(args[2])))
+  state = "underlay"
+  Send("enhancearmor " .. refKeyword() .. " " .. FIXED_UNDERLAY)
+end
+
+function onCraftError(name, line, args)
+  if not running then return end
+  warn("Crafting error: " .. line)
+  warn("Check your material/wearloc/cover/desc settings, or restock materials. Automation stopped.")
+  stopAutomation()
+end
+
+function onUnderlayAttemptDone(name, line, args)
+  if not running or state ~= "underlay" then return end
+  state = "examining"
+  examHp = nil
+  examStarted = false
+  EnableTriggerGroup("AFExamine", true)
+  Send("exam " .. refKeyword())
+end
+
+function onExamStart(name, line, args)
+  if not running or state ~= "examining" then return end
+  examStarted = true
+end
+
+function onExamAffects(name, line, args)
+  if not running or state ~= "examining" or not examStarted then return end
+  local stat = Trim(args[1]):lower()
+  if stat == "hp" then
+    examHp = tonumber(args[2]) or examHp
+  end
+end
+
+function onExamStop(name, line, args)
+  if not running or state ~= "examining" then return end
+  if not examStarted then
+    -- a blank line arrived before the real exam block started; ignore it
+    -- and keep waiting instead of finalizing with no data
+    return
+  end
+  examStarted = false
+  EnableTriggerGroup("AFExamine", false)
+  local rating = examHp or 0
+  info(string.format("Examined %s - HP rating: %d (threshold %d)", stripColorCodes(cfg.desc), rating, cfg.threshold))
+  if rating < cfg.threshold then
+    discardArmor()
+  else
+    sealArmor(rating)
+  end
+end
+
+function discardArmor()
+  discardCount = discardCount + 1
+  info("Below threshold - discarding and starting a new attempt.")
+  state = "discarding"
+  local cmds = {}
+  for c in cfg.discardCmd:gmatch("[^|]+") do
+    cmds[#cmds + 1] = Trim(c)
+  end
+  for _, c in ipairs(cmds) do
+    if c:find("%%s") then
+      queueSend(string.format(c, refKeyword()))
+    else
+      queueSend(c .. " " .. refKeyword())
+    end
+  end
+  queueCall(startAttempt)
+  startQueue()
+end
+
+function sealArmor(rating)
+  local coating = getCoatingFor(cfg.wearloc)
+  if not coating then
+    warn(string.format("No coating configured for wearloc '%s'. Use: forge setcoating %s <keyword>", cfg.wearloc, cfg.wearloc))
+    stopAutomation()
+    return
+  end
+  info(string.format("Rating %d meets threshold - sealing with %s.", rating, coating))
+  state = "coating"
+  Send("enhancearmor " .. refKeyword() .. " " .. coating)
+end
+
+function onCoatingDone(name, line, args)
+  if not running or state ~= "coating" then return end
+  info("Coating applied - stitching to completion.")
+  state = "stitching"
+  Send("makearmor " .. refKeyword())
+end
+
+function onStitchProgress(name, line, args)
+  if not running or state ~= "stitching" then return end
+  Send("makearmor " .. refKeyword())
+end
+
+function onArmorFinished(name, line, args)
+  if not running or state ~= "stitching" then return end
+  keeperCount = keeperCount + 1
+  totalKept = totalKept + 1
+  info(string.format("Finished armor %d/%d (%s armor).", keeperCount, cfg.batchSize, tostring(args[1])))
+  state = "idle"
+
+  local cmds = {}
+  for c in cfg.putCmd:gmatch("[^|]+") do
+    cmds[#cmds + 1] = Trim(c)
+  end
+  for _, c in ipairs(cmds) do
+    if c:find("%%s") then
+      queueSend(string.format(c, refKeyword()))
+    else
+      queueSend(c)
+    end
+  end
+
+  if keeperCount >= cfg.batchSize then
+    queueCall(stopAfterBatch)
+  else
+    queueCall(startAttempt)
+  end
+  startQueue()
+end
+
+function stopAfterBatch()
+  stopAutomation()
+  info(string.format("Batch complete - %d made. Automation stopped. Kept %d, discarded %d this session.", cfg.batchSize, totalKept, discardCount))
+end
+
+function onAfkOn(name, line, args)
+  isAfk = true
+end
+
+function onAfkOff(name, line, args)
+  isAfk = false
+end
+
+function onBotResume(name, line, args)
+  if not running or not cfg.useBot then return end
+  info("Bot cooldown is over - resuming.")
+  if isAfk then
+    Send("afk")
+  end
+  Send("bot start")
+  resendCurrentStep()
+end
+
+function resendCurrentStep()
+  if state == "creating" then
+    Send(string.format("makearmor %s %s %s %s", cfg.material, cfg.wearloc, cfg.cover, cfg.desc))
+
+  elseif state == "underlay" then
+    Send("enhancearmor " .. refKeyword() .. " " .. FIXED_UNDERLAY)
+
+  elseif state == "examining" then
+    examHp = nil
+    examStarted = false
+    EnableTriggerGroup("AFExamine", true)
+    Send("exam " .. refKeyword())
+
+  elseif state == "coating" then
+    local coating = getCoatingFor(cfg.wearloc)
+    if not coating then
+      warn(string.format("No coating configured for wearloc '%s'. Use: forge setcoating %s <keyword>", cfg.wearloc, cfg.wearloc))
+      stopAutomation()
+      return
+    end
+    Send("enhancearmor " .. refKeyword() .. " " .. coating)
+
+  elseif state == "stitching" then
+    Send("makearmor " .. refKeyword())
+
+  elseif state == "discarding" then
+    -- restart the discard sequence cleanly rather than guessing which
+    -- queued commands already went out
+    discardArmor()
+  end
+end
+
+function resumeAutomation()
+  if running then
+    warn("Already running.")
+    return
+  end
+  if state == "idle" then
+    warn("Nothing to resume - use 'forge start' to begin a new run.")
+    return
+  end
+
+  running = true
+  EnableTriggerGroup("AFCreate", true)
+  EnableTriggerGroup("AFUnderlay", true)
+  EnableTriggerGroup("AFCoating", true)
+  EnableTriggerGroup("AFStitch", true)
+  EnableTriggerGroup("AFBot", true)
+  info("Resuming ArmorForge automation at step: " .. state)
+  resendCurrentStep()
+end
+
+-- ============================================================
+--  Setup wizard
+-- ============================================================
+
+function armorForgeSetup()
+  local ans
+
+  ans = utils.inputbox("Material to build with?", "Material", (cfg.material ~= "" and cfg.material) or "rethin", "Courier", 9)
+  if not ans or Trim(ans) == "" then warn("Setup cancelled.") return end
+  local newMaterial = Trim(ans)
+
+  ans = utils.inputbox("Wear location - type 'body' or 'head'?", "Wear Location", "body", "Courier", 9)
+  if not ans or Trim(ans) == "" then warn("Setup cancelled.") return end
+  local wearAns = Trim(ans):lower()
+  local newWearloc
+  if wearAns == "body" then
+    newWearloc = "about"
+  elseif wearAns == "head" then
+    newWearloc = "head"
+  else
+    warn("Invalid wear location '" .. ans .. "' - expected 'body' or 'head'. Setup cancelled.")
+    return
+  end
+
+  ans = utils.inputbox("Cover this location? Type 'yes' or 'no'.", "Cover", "yes", "Courier", 9)
+  if not ans or Trim(ans) == "" then warn("Setup cancelled.") return end
+  local coverAns = Trim(ans):lower()
+  local newCover
+  if coverAns == "yes" or coverAns == "y" then
+    newCover = "cover"
+  elseif coverAns == "no" or coverAns == "n" then
+    newCover = "nocover"
+  else
+    warn("Invalid answer '" .. ans .. "' - expected 'yes' or 'no'. Setup cancelled.")
+    return
+  end
+
+  ans = utils.inputbox("Description for the armor?", "Description", (cfg.desc ~= "" and cfg.desc) or "a suit of armor", "Courier", 9)
+  if not ans or Trim(ans) == "" then warn("Setup cancelled.") return end
+  local newDesc = Trim(ans)
+
+  ans = utils.inputbox("Minimum HP rating required to keep the armor?", "Threshold", tostring((cfg.threshold > 0 and cfg.threshold) or 500), "Courier", 9)
+  if not ans or Trim(ans) == "" then warn("Setup cancelled.") return end
+  local newThreshold = tonumber(Trim(ans))
+  if not newThreshold then
+    warn("Invalid threshold '" .. ans .. "' - must be a number. Setup cancelled.")
+    return
+  end
+
+  ans = utils.inputbox("How many finished armors per batch?", "Batch Size", tostring((cfg.batchSize > 0 and cfg.batchSize) or 1), "Courier", 9)
+  if not ans or Trim(ans) == "" then warn("Setup cancelled.") return end
+  local newBatch = tonumber(Trim(ans))
+  if not newBatch or newBatch < 1 then
+    warn("Invalid batch size '" .. ans .. "' - must be a positive number. Setup cancelled.")
+    return
+  end
+
+  cfg.material  = newMaterial
+  cfg.wearloc   = newWearloc
+  cfg.cover     = newCover
+  cfg.desc      = newDesc
+  cfg.threshold = newThreshold
+  cfg.batchSize = math.floor(newBatch)
+  cfgSave()
+
+  info("Setup complete:")
+  ColourNote("white", "", string.format("  Material  : %s", cfg.material))
+  ColourNote("white", "", string.format("  Wearloc   : %s", cfg.wearloc))
+  ColourNote("white", "", string.format("  Cover     : %s", cfg.cover))
+  ColourNote("white", "", string.format("  Desc      : %s", cfg.desc))
+  ColourNote("white", "", string.format("  Underlay  : %s (fixed)", FIXED_UNDERLAY))
+  ColourNote("white", "", string.format("  Threshold : %s", tostring(cfg.threshold)))
+  ColourNote("white", "", string.format("  Batch     : %s", tostring(cfg.batchSize)))
+  if not getCoatingFor(cfg.wearloc) then
+    warn(string.format("Don't forget a coating for '%s': forge setcoating %s <keyword>", cfg.wearloc, cfg.wearloc))
+  end
+  if cfg.getCmd == "" then
+    warn("Don't forget a materials command: forge setget <cmd>")
+  end
+  if cfg.discardCmd == "" then
+    warn("Don't forget a discard command: forge setdiscard <cmd>")
+  end
+end
+
+-- ============================================================
+--  Command dispatcher
+-- ============================================================
+
+function armorForgeCommand(name, line, args)
+  local input = Trim(args[1] or "")
+  if input == "" then
+    displayStatus()
+    return
+  end
+  local verb, rest = input:match("^(%S+)%s*(.*)$")
+  verb = verb:lower()
+  rest = Trim(rest or "")
+
+  if verb == "setup" then
+    armorForgeSetup()
+
+  elseif verb == "setmaterial" then
+    if rest == "" then warn("Usage: forge setmaterial <keyword>") return end
+    cfg.material = rest
+    cfgSave()
+    info("Material set to: " .. rest)
+
+  elseif verb == "setwearloc" then
+    if rest == "" then warn("Usage: forge setwearloc <about|head|...>") return end
+    cfg.wearloc = rest:lower()
+    cfgSave()
+    info("Wearloc set to: " .. cfg.wearloc)
+
+  elseif verb == "setcover" then
+    if rest == "" or (rest ~= "cover" and rest ~= "nocover") then
+      warn("Usage: forge setcover <cover|nocover>")
+      return
+    end
+    cfg.cover = rest
+    cfgSave()
+    info("Cover set to: " .. rest)
+
+  elseif verb == "setdesc" then
+    if rest == "" then warn("Usage: forge setdesc <description text>") return end
+    cfg.desc = rest
+    cfgSave()
+    info("Description set to: " .. rest)
+
+  elseif verb == "setthreshold" then
+    local n = tonumber(rest)
+    if not n then warn("Usage: forge setthreshold <number>") return end
+    cfg.threshold = n
+    cfgSave()
+    info("Threshold set to: " .. tostring(n))
+
+  elseif verb == "setcoating" then
+    local wearloc, coating = rest:match("^(%S+)%s+(.+)$")
+    if not wearloc then
+      warn("Usage: forge setcoating <wearloc> <keyword>")
+      return
+    end
+    cfg.coatingMap[wearloc:lower()] = coating
+    cfgSave()
+    info(string.format("Coating for '%s' set to: %s", wearloc:lower(), coating))
+
+  elseif verb == "setget" then
+    if rest == "" then warn("Usage: forge setget <cmd>|<cmd>...") return end
+    cfg.getCmd = rest
+    cfgSave()
+    info("Get command(s) set to: " .. rest)
+
+  elseif verb == "setput" then
+    if rest == "" then warn("Usage: forge setput <cmd> (use %s for the keyword)") return end
+    cfg.putCmd = rest
+    cfgSave()
+    info("Put command set to: " .. rest)
+
+  elseif verb == "setdiscard" then
+    if rest == "" then warn("Usage: forge setdiscard <cmd> (use %s for the keyword)") return end
+    cfg.discardCmd = rest
+    cfgSave()
+    info("Discard command set to: " .. rest)
+
+  elseif verb == "setbatch" then
+    local n = tonumber(rest)
+    if not n or n < 1 then warn("Usage: forge setbatch <number> (must be a positive number)") return end
+    cfg.batchSize = math.floor(n)
+    cfgSave()
+    info("Batch size set to: " .. cfg.batchSize)
+
+  elseif verb == "setbot" then
+    local botAns = rest:lower()
+    if botAns == "on" then
+      cfg.useBot = true
+    elseif botAns == "off" then
+      cfg.useBot = false
+    else
+      warn("Usage: forge setbot <on|off>")
+      return
+    end
+    cfgSave()
+    info("Bot flag " .. (cfg.useBot and "ON - will send 'bot start' and handle cooldown resume automatically." or "OFF - won't touch the bot flag; you're responsible for monitoring."))
+
+  elseif verb == "start" then
+    local errors = {}
+    if cfg.material  == "" then errors[#errors+1] = "material (forge setmaterial)" end
+    if cfg.wearloc   == "" then errors[#errors+1] = "wearloc (forge setwearloc)" end
+    if cfg.cover     == "" then errors[#errors+1] = "cover (forge setcover)" end
+    if cfg.desc      == "" then errors[#errors+1] = "desc (forge setdesc)" end
+    if cfg.threshold <= 0  then errors[#errors+1] = "threshold (forge setthreshold)" end
+    if cfg.getCmd    == "" then errors[#errors+1] = "getCmd (forge setget)" end
+    if cfg.discardCmd == "" then errors[#errors+1] = "discardCmd (forge setdiscard)" end
+    if not getCoatingFor(cfg.wearloc) then
+      errors[#errors+1] = string.format("coating for wearloc '%s' (forge setcoating %s <keyword>)", cfg.wearloc, cfg.wearloc)
+    end
+    if #errors > 0 then
+      warn("Cannot start - the following settings need attention:")
+      for _, e in ipairs(errors) do
+        ColourNote("orange", "", "  - " .. e)
+      end
+      return
+    end
+
+    running = true
+    keeperCount = 0
+    EnableTriggerGroup("AFCreate", true)
+    EnableTriggerGroup("AFUnderlay", true)
+    EnableTriggerGroup("AFCoating", true)
+    EnableTriggerGroup("AFStitch", true)
+    EnableTriggerGroup("AFBot", true)
+    info("ArmorForge automation STARTED. Type 'forge stop' to halt.")
+    if cfg.useBot then
+      queueSend("bot start")
+    end
+    startAttempt()
+
+  elseif verb == "stop" then
+    stopAutomation()
+    info(string.format("ArmorForge automation STOPPED. Kept %d, discarded %d this session.", totalKept, discardCount))
+
+  elseif verb == "resume" then
+    resumeAutomation()
+
+  elseif verb == "status" then
+    displayStatus()
+
+  elseif verb == "verbose" then
+    cfg.verbose = not cfg.verbose
+    cfgSave()
+    ColourNote("cyan", "", "[ArmorForge] Automated messages " .. (cfg.verbose and "ON" or "OFF") .. ".")
+
+  elseif verb == "help" then
+    displayHelp()
+
+  else
+    warn("Unknown command '" .. verb .. "'. Type 'forge help' for a list of commands.")
+  end
+end
+
+function displayStatus()
+  ColourNote("cyan", "", "[ArmorForge] ===== Current Settings =====")
+  ColourNote("white", "", string.format("  Material     : %s", cfg.material))
+  ColourNote("white", "", string.format("  Wearloc      : %s", cfg.wearloc))
+  ColourNote("white", "", string.format("  Cover        : %s", cfg.cover))
+  ColourNote("white", "", string.format("  Desc         : %s", cfg.desc))
+  ColourNote("white", "", string.format("  Underlay     : %s (fixed)", FIXED_UNDERLAY))
+  ColourNote("white", "", string.format("  Threshold    : %s", tostring(cfg.threshold)))
+  ColourNote("white", "", string.format("  Get command(s): %s", cfg.getCmd))
+  ColourNote("white", "", string.format("  Put command  : %s", cfg.putCmd))
+  ColourNote("white", "", string.format("  Discard cmd  : %s", cfg.discardCmd))
+  ColourNote("white", "", string.format("  Batch size   : %d", cfg.batchSize))
+  ColourNote("white", "", string.format("  Bot flag     : %s", cfg.useBot and "on" or "off"))
+  ColourNote("white", "", "  Coatings     :")
+  for w, c in pairs(cfg.coatingMap) do
+    ColourNote("white", "", string.format("    %s -> %s", w, c))
+  end
+  ColourNote("white", "", string.format("  Running      : %s (%s)", tostring(running), state))
+  ColourNote("white", "", string.format("  This batch   : %d / %d kept", keeperCount, cfg.batchSize))
+  ColourNote("white", "", string.format("  This session : %d kept, %d discarded, %d attempts", totalKept, discardCount, attemptCount))
+  ColourNote("white", "", string.format("  Verbose msgs : %s", cfg.verbose and "on" or "off"))
+end
+
+function displayHelp()
+  ColourNote("cyan",   "", "===========================================")
+  ColourNote("cyan",   "", "  LotJ Armor Forge - Help")
+  ColourNote("cyan",   "", "===========================================")
+  ColourNote("yellow", "", "--- Setup Commands ---")
+  ColourNote("white",  "", "  forge setup")
+  ColourNote("silver", "", "    Popup wizard for material, wearloc, cover, desc, threshold, batch.")
+  ColourNote("silver", "", "    Underlay is fixed to bacta. Set coating/get/put/discard separately.")
+  ColourNote("white",  "", "  forge setmaterial <keyword>")
+  ColourNote("silver", "", "    Material to build with. Example: forge setmaterial rethin")
+  ColourNote("white",  "", "  forge setwearloc <about|head|...>")
+  ColourNote("silver", "", "    Wear location for makearmor. Also selects the coating to use.")
+  ColourNote("white",  "", "  forge setcover <cover|nocover>")
+  ColourNote("silver", "", "    Cover option passed to makearmor.")
+  ColourNote("white",  "", "  forge setdesc <description text>")
+  ColourNote("silver", "", "    Description text passed to makearmor.")
+  ColourNote("white",  "", "  forge setthreshold <number>")
+  ColourNote("silver", "", "    Minimum HP rating required to keep the armor.")
+  ColourNote("white",  "", "  forge setcoating <wearloc> <keyword>")
+  ColourNote("silver", "", "    Coating to use for a given wearloc. Defaults: about=ablative, head=plating")
+  ColourNote("white",  "", "  forge setget <cmd>|<cmd>|...")
+  ColourNote("silver", "", "    Command(s) to fetch materials before each attempt.")
+  ColourNote("white",  "", "  forge setput <cmd>")
+  ColourNote("silver", "", "    Command to deposit each finished armor. Use %s for the keyword.")
+  ColourNote("white",  "", "  forge setdiscard <cmd>")
+  ColourNote("silver", "", "    Command to discard a below-threshold armor. Use %s for the keyword.")
+  ColourNote("silver", "", "    Example: forge setdiscard junk %s")
+  ColourNote("white",  "", "  forge setbatch <number>")
+  ColourNote("silver", "", "    How many finished armors to make (deposit each, then stop). Default: 1")
+  ColourNote("white",  "", "  forge setbot <on|off>")
+  ColourNote("silver", "", "    Off (default): don't touch the bot flag. On: auto bot start/AFK/resume.")
+  ColourNote("yellow", "", "--- Run Commands ---")
+  ColourNote("white",  "", "  forge start")
+  ColourNote("silver", "", "    Begin automation: fetch materials, craft, check rating, seal/stitch or discard, repeat.")
+  ColourNote("white",  "", "  forge stop")
+  ColourNote("silver", "", "    Stop the automation after the current step. Progress is kept.")
+  ColourNote("white",  "", "  forge resume")
+  ColourNote("silver", "", "    Resume at the step automation was stopped or interrupted on.")
+  ColourNote("white",  "", "  forge status")
+  ColourNote("silver", "", "    Show all current settings and progress.")
+  ColourNote("white",  "", "  forge verbose")
+  ColourNote("silver", "", "    Toggle automated status messages on or off.")
+  ColourNote("white",  "", "  forge help")
+  ColourNote("silver", "", "    Show this help text.")
+  ColourNote("cyan",   "", "===========================================")
+end
+
+-- ============================================================
+--  Lifecycle
+-- ============================================================
+
+function OnPluginSaveState()
+  cfgSave()
+end
+
+]]>
+</script>
+
+</muclient>
