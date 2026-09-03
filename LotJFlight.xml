@@ -42,7 +42,7 @@ v1.42 -
 </triggers>
 
 <aliases>
-	<alias name="Flytoarg" match="flyto *" script="beginFlight" enabled="y" group="FlightCmd" ignore_case="y" sequence="100" />
+	<alias name="Flytoarg" match="^flyto(.*)$" script="beginFlight" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
 	<alias name="Flyfinish" match="^flyfinish (.*)$" script="finishFlight" regexp="y" enabled="y" group="FlightCmd" ignore_case="y" sequence="100" />
 	<alias name="Flystatus" match="flystatus" script="flightStatus" enabled="y" group="FlightCmd" ignore_case="y" sequence="100" />
 	<alias name="Flyauto" match="^flyauto( +(.*))?$" script="flyAuto" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
@@ -51,7 +51,6 @@ v1.42 -
   <alias match="^flychecksale$" script="toggleCheckSale" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
 	<alias name="FlyReenterToggle" match="^flyreenter(\s*(.*))?$" script="toggleReenter" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
 	<alias name="fighterclear" match="fighterclear" script="fighterClear" enabled="y" regexp="n" group="FlightCmd" ignore_case="y" sequence="100" />
-  <alias match="^flyroute(.*)$" script="beginRoute" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
   <alias match="^flyland(\s*(.*))?$" script="flyLand" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
   <alias match="^flyship(.*)$" script="flyShip" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
   <alias match="^flydest(.*)$" script="flyDest" enabled="y" regexp="y" group="FlightCmd" ignore_case="y" sequence="100" />
@@ -521,8 +520,8 @@ function endFlight()
   end
   Send("openhatch")
   Send("leaveship")
-  Send("closehatch '"..shipName.."'")
-  Send("refuel '" .. shipName .. "' full")
+  Send("closehatch "..shipName)
+  Send("refuel " .. shipName .. " full")
   if checkSale then
     Send("ships sale")
   end
@@ -531,7 +530,7 @@ function endFlight()
   -- advance route queue if there are more hops
   if #routeQueue > 0 then
     local nextPlanet = table.remove(routeQueue, 1)
-    ColourNote("yellow","","FlyRoute: Hop complete. Next destination: '"..nextPlanet.."' ("..#routeQueue.." hop"..(#routeQueue == 1 and "" or "s").." remaining after this).")
+    ColourNote("yellow","","FlyTo: Hop complete. Next destination: '"..nextPlanet.."' ("..#routeQueue.." hop"..(#routeQueue == 1 and "" or "s").." remaining after this).")
     DoAfterSpecial(3, 'startNextHop("'..nextPlanet..'")', sendto.script)
   else
     if reentership then -- if we are reentering ship, delay toggle off
@@ -654,15 +653,15 @@ function coursePlanet()
   local info = resolveDestType(planetName)
   if info.type == "sector" then
     -- empty sector, nothing to orbit - advance route immediately
-    ColourNote("yellow","","FlyRoute: Sector waypoint '"..planetName.."' reached. Advancing route...")
+    ColourNote("yellow","","FlyTo: Sector waypoint '"..planetName.."' reached. Advancing route...")
     landingSites = {}
     lastPlanet = planetName
     if #routeQueue > 0 then
       local nextDest = table.remove(routeQueue, 1)
-      ColourNote("yellow","","FlyRoute: Next destination: '"..nextDest.."' ("..(#routeQueue).." hop"..(#routeQueue==1 and "" or "s").." remaining after this).")
+      ColourNote("yellow","","FlyTo: Next destination: '"..nextDest.."' ("..(#routeQueue).." hop"..(#routeQueue==1 and "" or "s").." remaining after this).")
       DoAfterSpecial(2, 'startNextHopInFlight("'..nextDest..'")', sendto.script)
     else
-      ColourNote("yellow","","FlyRoute: Route complete.")
+      ColourNote("yellow","","FlyTo: Route complete.")
       toggleFlyOff()
     end
   elseif info.type == "station" then
@@ -771,57 +770,46 @@ function finishFlight(name, list, args)
 	end
 end
 
-function beginRoute(name, list, args)
+function beginFlight(name, list, args)
   local input = Trim(args[1] or "")
   if input == "" then
-    ColourNote("red","","Usage: flyroute <planet1> <planet2> ...  (space or comma separated)")
-    return
+    input = utils.inputbox("Enter destination(s) to fly to (space or comma separated for multi-hop):", "Destination", "Planet", "Courier", 9)
+    if not input then
+      ColourNote("red","","Cancel detected, aborting.")
+      return
+    end
+    input = Trim(input)
   end
   -- split on commas or spaces, filter blanks
-  local planets = {}
+  local dests = {}
   for _, p in ipairs(utils.split(input, ",")) do
     for _, q in ipairs(utils.split(Trim(p), " ")) do
       q = Trim(q)
       if q ~= "" then
-        planets[#planets + 1] = q
+        dests[#dests + 1] = q
       end
     end
   end
-  if #planets < 1 then
-    ColourNote("red","","FlyRoute: No valid planet names found.")
+  if #dests < 1 then
+    ColourNote("red","","FlyTo: No valid destination names found.")
     return
   end
   -- first destination goes into planetName now; rest queue up
   routeQueue = {}
-  for i = 2, #planets do
-    routeQueue[#routeQueue + 1] = planets[i]
+  for i = 2, #dests do
+    routeQueue[#routeQueue + 1] = dests[i]
   end
-  -- print the planned route
-  ColourNote("yellow","","FlyRoute: Planned route ("..#planets.." hop"..(#planets == 1 and "" or "s").."):")
-  for i, p in ipairs(planets) do
-    local info = resolveDestType(p)
-    ColourNote(gray,"","  "..i..". ",cyan,"",p,gray,""," ["..info.type.."]")
+  if #dests > 1 then
+    ColourNote("yellow","","FlyTo: Planned route ("..#dests.." hop"..(#dests == 1 and "" or "s").."):")
+    for i, p in ipairs(dests) do
+      local info = resolveDestType(p)
+      ColourNote(gray,"","  "..i..". ",cyan,"",p,gray,""," ["..info.type.."]")
+    end
   end
   -- kick off first hop
   enterShip()
   toCockpit()
-  doLaunchSequence(planets[1])
-end
-
-function beginFlight(name, list, args)
-  local dest
-  if args[1] ~= "" then
-    dest = Trim(args[1])
-  else
-    dest = utils.inputbox("Enter destination name to fly to:", "Destination", "Planet", "Courier", 9)
-    if not dest then
-      ColourNote("red","","Cancel detected, aborting.")
-      return
-    end
-  end
-  enterShip()
-  toCockpit()
-  doLaunchSequence(dest)
+  doLaunchSequence(dests[1])
 end
 
 function enterShip(name, list, args)
@@ -842,13 +830,13 @@ function enterShip(name, list, args)
       hatchCode = tonumber(num)
     end
   end
-  Send("refuel '" .. shipName .. "' full")
+  Send("refuel " .. shipName .. " full")
   if (hatchCode < 1) then
-    Send("openhatch '" .. shipName .. "'")
+    Send("openhatch " .. shipName)
   else
-    Send("openhatch '" .. shipName .. "' " .. hatchCode)
+    Send("openhatch " .. shipName .. " " .. hatchCode)
   end
-  Send("enter '" .. shipName .. "'")
+  Send("enter " .. shipName)
   Send("closehatch")
 end
 
